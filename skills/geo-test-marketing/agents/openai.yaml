@@ -1,0 +1,6 @@
+interface:
+  display_name: "Гео-тесты для маркетинга"
+  short_description: "Гео-эксперименты: метрика, перетекания, кластеры, мощность, назначение гео, lift и iROAS"
+  default_prompt: "Помоги спроектировать гео-тест для рекламы: "
+policy:
+  allow_implicit_invocation: true

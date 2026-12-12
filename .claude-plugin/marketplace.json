@@ -1,0 +1,11 @@
+{
+  "name": "geo-test-marketing",
+  "owner": { "name": "ttyupina109-debug" },
+  "plugins": [
+    {
+      "name": "geo-test-marketing",
+      "source": "./",
+      "description": "Гео-тесты для маркетинга: дизайн, мощность и оценка lift с проверенными расчётами."
+    }
+  ]
+}

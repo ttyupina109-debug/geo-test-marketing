@@ -1,0 +1,500 @@
+"""Проверка geo_tools.py: сверка с Meridian GeoX, statsmodels, scipy и симуляции с известным ответом.
+
+Запуск:  pip install -r requirements.txt
+         pytest -q tests/            (или: python tests/test_geo_tools.py — печатает сводку)
+"""
+import json
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+from scipy import optimize, stats
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent / "skills/geo-test-marketing/scripts"))
+sys.path.insert(0, str(HERE))
+import geo_tools as gt  # noqa: E402
+from sim import simulate_panel  # noqa: E402
+
+RESULTS = []
+
+
+def report(name, ok, detail):
+    RESULTS.append((name, ok, detail))
+    assert ok, f"{name}: {detail}"
+
+
+def _split(T, n_post):
+    post = np.arange(T) >= T - n_post
+    return ~post, post
+
+
+def _inject(p, treat, post, delta):
+    q = p.copy()
+    q.values[np.ix_(post, treat)] *= 1 + delta
+    return q
+
+
+# ======================================================================
+# Сверка с библиотеками и эталонами
+# ======================================================================
+
+def test_tbr_vs_meridian_geox():
+    """Точечная оценка TBR совпадает с Meridian GeoX 1.0.1 на тех же данных и гео."""
+    ref = json.loads((HERE / "data/geox_reference.json").read_text())
+    df = pd.read_csv(HERE / "data/geox_panel.csv", index_col="date")
+    p = gt.GeoPanel(df.index.values, df.columns, df.to_numpy())
+    treat = p.mask(ref["treatment_geos"])
+    post = p.date_mask(ref["analysis_start"], ref["analysis_end"])
+    r = gt.estimate_effect(p.values, treat, ~treat, ~post, post, "tbr")
+    ok = abs(r["effect"] - ref["geox_lift_abs"]) < 0.05 and abs(r["lift"] - ref["geox_percent_lift"]) < 1e-6
+    report("TBR = Meridian GeoX (эффект и lift)", ok,
+           f"эффект {r['effect']:.2f} vs {ref['geox_lift_abs']:.2f}; lift {r['lift']:.5f} vs {ref['geox_percent_lift']:.5f}")
+
+
+def test_tbr_live_geox_if_installed():
+    """Если meridian-geox установлен — живая сверка с его регрессией (иначе пропуск)."""
+    try:
+        from meridian_geox.methodology import tbr as gx  # noqa: F401
+    except Exception:
+        RESULTS.append(("TBR = GeoX вживую", True, "пропущено: meridian-geox не установлен"))
+        return
+    import jax.numpy as jnp
+    rng = np.random.default_rng(0)
+    x = rng.normal(100, 10, 60)
+    y = 5 + 0.8 * x + rng.normal(0, 2, 60)
+    a, b = gx._fit_linear_regression(jnp.array(x), jnp.array(y))
+    a2, b2 = gt._ols_nonneg(x, y)
+    report("TBR = GeoX вживую", abs(float(a) - a2) < 1e-3 and abs(float(b) - b2) < 1e-5, f"{float(b):.6f} vs {b2:.6f}")
+
+
+def test_tbr_vs_statsmodels():
+    import statsmodels.api as sm
+    rng = np.random.default_rng(1)
+    x = rng.normal(1000, 80, 90)
+    y = 50 + 0.6 * x + rng.normal(0, 15, 90)
+    pre = np.ones(90, bool)
+    f = gt.tbr_fit(y, x, pre)
+    ref = sm.OLS(y, sm.add_constant(x)).fit().params
+    report("TBR = statsmodels OLS", abs(f["a"] - ref[0]) < 1e-8 and abs(f["b"] - ref[1]) < 1e-10,
+           f"b {f['b']:.6f} vs {ref[1]:.6f}")
+
+
+def test_trimmed_match_vs_scipy_yuen():
+    """Trimmed Match при Δspend = 1: оценка = усечённое среднее (scipy.trim_mean), p-value = тест Юэна."""
+    rng = np.random.default_rng(2)
+    dy = np.concatenate([rng.normal(3, 5, 28), [60, -45]])
+    r = gt.trimmed_match(dy, np.ones(30), trim_rate=0.1, conf=0.9)
+    tm = stats.trim_mean(dy, 0.1)
+    # тест Юэна: двухвыборочный scipy с постоянной второй выборкой даёт одновыборочный тест
+    yuen = stats.ttest_ind(dy, np.zeros(30), trim=0.1)
+    m, se, h = gt._trimmed_stats(dy, 0.1)
+    ok = abs(r["estimate"] - tm) < 1e-9 and abs(m / se - yuen.statistic) < 1e-9
+    # граница интервала: t-статистика равна критическому значению
+    crit = stats.t.ppf(0.95, h - 1)
+    m_lo, se_lo, _ = gt._trimmed_stats(dy - r["ci"][0], 0.1)
+    ok = ok and abs(m_lo / se_lo - crit) < 1e-6
+    report("Trimmed Match = scipy trim_mean и тест Юэна", ok, f"{r['estimate']:.4f} vs {tm:.4f}; t {m / se:.4f} vs {yuen.statistic:.4f}")
+
+
+def test_trimmed_match_zero_trim_is_ratio():
+    """Без усечения оценка iROAS = ΣΔy / ΣΔx (известное свойство Trimmed Match)."""
+    rng = np.random.default_rng(3)
+    dx = rng.uniform(50, 200, 20)
+    dy = 2.5 * dx + rng.normal(0, 40, 20)
+    r = gt.trimmed_match(dy, dx, trim_rate=0.0)
+    report("Trimmed Match без усечения = ΣΔy/ΣΔx", abs(r["estimate"] - dy.sum() / dx.sum()) < 1e-9,
+           f"{r['estimate']:.6f} vs {dy.sum() / dx.sum():.6f}")
+
+
+def test_synthetic_control_vs_slsqp():
+    """Веса синтетического контроля: точное восстановление и не хуже scipy SLSQP по целевой функции."""
+    rng = np.random.default_rng(4)
+    X = rng.lognormal(0, 0.3, (80, 12)) * 100
+    w_true = np.zeros(12)
+    w_true[[1, 4, 7]] = [0.5, 0.3, 0.2]
+    w, _ = gt.synthetic_control_weights(X, X @ w_true)
+    y = X @ w_true + rng.normal(0, 5, 80)
+    w2, _ = gt.synthetic_control_weights(X, y)
+    f = lambda v: ((X @ v - y) ** 2).sum()
+    sl = optimize.minimize(f, np.full(12, 1 / 12), method="SLSQP", bounds=[(0, 1)] * 12,
+                           constraints={"type": "eq", "fun": lambda v: v.sum() - 1}, options={"ftol": 1e-14, "maxiter": 1000})
+    ok = np.abs(w - w_true).max() < 1e-3 and f(w2) <= sl.fun * (1 + 1e-6) and abs(w2.sum() - 1) < 1e-9 and w2.min() >= 0
+    report("Синтетический контроль = SLSQP", ok, f"max|w−w*| {np.abs(w - w_true).max():.1e}; цель {f(w2):.2f} vs {sl.fun:.2f}")
+
+
+def test_mde_formula_matches_geox():
+    """MDE = (z_{0,95} + z_{0,8}) × SE при α = 0,1 (формула GeoX)."""
+    m = gt.mde_from_se(100.0, alpha=0.1, power=0.8)
+    report("MDE = (z + z)·SE", abs(m - (stats.norm.ppf(0.95) + stats.norm.ppf(0.8)) * 100) < 1e-9, f"{m:.3f}")
+
+
+def test_meridian_prior():
+    r = gt.meridian_roi_prior(2.0, (1.0, 4.0), conf=0.9)
+    ok = abs(r["mu"] - math.log(2)) < 1e-12 and abs(r["sigma"] - math.log(4) / (2 * stats.norm.ppf(0.95))) < 1e-12
+    ok = ok and not gt.meridian_roi_prior(0.8, (-0.2, 1.6))["ok"]
+    report("ROI-приор для Meridian (логнормальный)", ok, f"mu {r['mu']:.3f}, sigma {r['sigma']:.3f}")
+
+
+# ======================================================================
+# Симуляции: калибровка выводов
+# ======================================================================
+
+def _rt_sim(method, delta, n, law_fn, G=30, T=150, n_post=28, n_perm=199, seed0=0):
+    rej = cover = 0
+    lifts = []
+    for s in range(n):
+        p = simulate_panel(G=G, T=T, seed=1000 + seed0 + s)
+        law = law_fn(p)
+        treat = law.draw(p.geos, np.random.default_rng(50_000 + seed0 + s))
+        pre, post = _split(T, n_post)
+        p = _inject(p, treat, post, delta)
+        r = gt.randomization_test(p, p.geos[treat], law, pre, post, method, n_perm=n_perm, seed=s)
+        rej += r["p_value"] < 0.1
+        cover += r["ci_lift"][0] <= delta <= r["ci_lift"][1]
+        lifts.append(r["lift"])
+    return rej / n, cover / n, float(np.mean(lifts))
+
+
+def test_randomization_aa_tbr():
+    rej, cov, _ = _rt_sim("tbr", 0.0, 300, lambda p: gt.assign_random(0.5))
+    report("Рандомизационный тест TBR: A/A, α = 10%", 0.065 <= rej <= 0.14 and cov >= 0.85,
+           f"ложных находок {rej:.1%}, покрытие 90% ДИ {cov:.1%} (300 A/A)")
+
+
+def test_randomization_effect_tbr():
+    rej, cov, m = _rt_sim("tbr", 0.05, 200, lambda p: gt.assign_random(0.5), seed0=7)
+    report("TBR: эффект +5% — несмещённость, мощность, покрытие", abs(m - 0.05) < 0.005 and rej > 0.7 and 0.85 <= cov <= 0.95,
+           f"средний lift {m:.2%}, мощность {rej:.0%}, покрытие {cov:.1%}")
+
+
+def test_randomization_aa_sdid():
+    rej, _, _ = _rt_sim("sdid", 0.0, 100, lambda p: gt.assign_random(0.5), G=14, T=90, n_perm=19, seed0=3)
+    report("Рандомизационный тест SDID: A/A, α = 10%", rej <= 0.17, f"ложных находок {rej:.1%} (100 A/A)")
+
+
+def test_rerandomization_valid():
+    """Выбор назначения по порогу R² (ререндомизация) + тот же фильтр в плацебо → α соблюдается."""
+    rej = 0
+    n = 120
+    for s in range(n):
+        p = simulate_panel(G=30, T=150, seed=3000 + s)
+        pre, post = _split(150, 28)
+        hist = p.subset(end=str(p.dates[pre][-1]))
+        ch = gt.choose_assignment(hist, gt.assign_random(0.5), test_len=28, n_candidates=200, accept_top=0.2, seed=s)
+        r = gt.randomization_test(p, ch["treat_geos"], ch["law"], pre, post, "tbr", n_perm=99, seed=s, lift_grid=[0.0])
+        rej += r["p_value"] < 0.1
+    report("Ререндомизация по R²: A/A с тем же фильтром", rej / n <= 0.16, f"ложных находок {rej / n:.1%} ({n} A/A)")
+
+
+def test_trimmed_match_coverage_with_outlier_pair():
+    """Парный дизайн: lift +5%, в каждом тесте одна пара с локальным всплеском ×3 в тестовом гео."""
+    cover = 0
+    est_tm, est_tbr = [], []
+    n = 120
+    for s in range(n):
+        p = simulate_panel(G=30, T=120, seed=5000 + s)
+        pr = gt.make_pairs(p)
+        law = gt.AssignmentLaw(rule="pairs", pairs=pr["pairs"])
+        treat = law.draw(p.geos, np.random.default_rng(s))
+        pre, post = _split(120, 28)
+        p = _inject(p, treat, post, 0.05)
+        j = np.where(treat)[0][s % treat.sum()]
+        p.values[post, j] *= 3.0  # аномалия, не связанная с тестом
+        pa = np.array([pr["pairs"].get(g, -1) for g in p.geos])
+        r = gt.estimate_effect(p.values, treat, law.control_mask(p.geos, treat), pre, post, "tm", pairs=pa)
+        est_tm.append(r["lift"])
+        cover += r["tm"]["ci"][0] <= 0.05 <= r["tm"]["ci"][1]
+        est_tbr.append(gt.estimate_effect(p.values, treat, law.control_mask(p.geos, treat), pre, post, "tbr")["lift"])
+    med_tm, med_tbr = np.median(est_tm), np.median(est_tbr)
+    report("Trimmed Match устойчив к аномальной паре", abs(med_tm - 0.05) < 0.02 and med_tbr > 0.1 and cover / n >= 0.8,
+           f"медиана lift TM {med_tm:.1%} vs TBR {med_tbr:.1%} (истина 5%); покрытие 90% ДИ TM {cover / n:.0%}")
+
+
+def test_simulate_design_power_matches():
+    """MDE из simulate_design: на свежих данных с эффектом = MDE мощность ≈ 80%."""
+    p = simulate_panel(G=40, T=200, seed=11)
+    d = gt.simulate_design(p, gt.assign_random(0.5), "tbr", test_len=28, n_windows=5, n_draws=60,
+                           effects=(0.0,), alpha=0.1, power=0.8, seed=1)
+    mde = d["mde"]
+    hits = 0
+    n = 150
+    for s in range(n):
+        q = simulate_panel(G=40, T=200, seed=7000 + s)
+        treat = gt.assign_random(0.5).draw(q.geos, np.random.default_rng(s))
+        pre, post = _split(200, 28)
+        q = _inject(q, treat, post, mde)
+        r = gt.estimate_effect(q.values, treat, ~treat, pre, post, "tbr")
+        hits += abs(r["lift"]) > stats.norm.ppf(0.95) * d["se"]
+    report("MDE из истории даёт обещанную мощность", 0.65 <= hits / n <= 0.93,
+           f"MDE {mde:.2%}, мощность на новых данных {hits / n:.0%} (план 80%)")
+
+
+def test_sdid_handles_level_shift():
+    """Тестовые гео с другим уровнем и общим трендом: SDID и DiD восстанавливают эффект."""
+    rng = np.random.default_rng(12)
+    T, G = 120, 20
+    trend = np.linspace(100, 160, T)
+    Y = trend[:, None] * rng.uniform(0.8, 1.2, G) + rng.normal(0, 2, (T, G))
+    treat = np.zeros(G, bool)
+    treat[:6] = True
+    Y[:, treat] += 40
+    pre, post = _split(T, 20)
+    true = 0.08 * Y[np.ix_(post, treat)].sum()
+    Y[np.ix_(post, treat)] *= 1.08
+    r_sdid = gt.estimate_effect(Y, treat, ~treat, pre, post, "sdid")
+    r_tbr = gt.estimate_effect(Y, treat, ~treat, pre, post, "tbr")
+    ok = abs(r_sdid["effect"] / true - 1) < 0.1 and abs(r_tbr["effect"] / true - 1) < 0.1
+    report("SDID/TBR при разных уровнях и общем тренде", ok,
+           f"SDID {r_sdid['effect'] / true:.3f}, TBR {r_tbr['effect'] / true:.3f} от истинного эффекта")
+
+
+def test_time_placebo_calibration():
+    rej = 0
+    n = 150
+    for s in range(n):
+        p = simulate_panel(G=20, T=365, seed=9000 + s)
+        treat = gt.assign_random(0.5).draw(p.geos, np.random.default_rng(s))
+        pre, post = _split(365, 14)
+        r = gt.time_placebo_test(p, p.geos[treat], p.geos[~treat], pre, post, "tbr", step=7)
+        rej += r["p_value"] < 0.1
+    report("Плацебо во времени: A/A", 0.04 <= rej / n <= 0.17, f"ложных находок {rej / n:.1%} ({n} A/A, год истории)")
+
+
+# ======================================================================
+# Данные: недолёты, выбросы, очистка
+# ======================================================================
+
+def _dirty_panel():
+    p = simulate_panel(G=30, T=150, seed=21)
+    truth = p.values.copy()
+    Y = p.values
+    Y[60:63, 3] *= 0.2          # недолёт данных гео g03 на 3 дня
+    Y[90, 7] *= 6               # крупный заказ в g07
+    Y[100, 11] = np.nan         # пропуск
+    Y[120, :] *= 0.4            # общий провал (праздник / сбой выгрузки)
+    Y[:, 29] = np.where(np.arange(150) % 3 == 0, Y[:, 29], 0)  # гео почти без отклика
+    return p, truth
+
+
+def test_quality_report_finds_planted_problems():
+    p, _ = _dirty_panel()
+    dq = gt.panel_quality_report(p)
+    gap = [g for g in dq["gaps"] if g["geo"] == "g03"]
+    ok = bool(gap) and gap[0]["start"] == str(p.dates[60]) and gap[0]["days"] == 3
+    ok = ok and any(s["geo"] == "g07" and s["date"] == str(p.dates[90]) for s in dq["spikes"])
+    ok = ok and "g11" in dq["missing_by_geo"] and str(p.dates[120]) in dq["outlier_dates"]
+    ok = ok and "g29" in dq["low_response_geos"]
+    ok = ok and not any(g["start"] == str(p.dates[120]) for g in dq["gaps"])  # общий провал ≠ недолёт гео
+    report("Аудит данных: недолёт, всплеск, пропуск, общий провал, гео без отклика", ok,
+           f"недолёт {gap[:1]}, всплесков {len(dq['spikes'])}, дат-выбросов {dq['outlier_dates']}")
+
+
+def test_clean_panel_impute_and_cap():
+    p, truth = _dirty_panel()
+    dq = gt.panel_quality_report(p)
+    c, log = gt.clean_panel(p, gaps=dq["gaps"], impute="share", cap_spikes=True, drop_dates=[p.dates[120]])
+    err_gap = np.abs(c.values[60:63, 3] / truth[60:63, 3] - 1).max()
+    err_nan = abs(c.values[100, 11] / truth[100, 11] - 1)
+    capped = c.values[90, 7] < 3 * truth[90, 7]
+    ok = err_gap < 0.3 and err_nan < 0.3 and capped and np.isnan(c.values[120]).all() and log["imputed_cells"] >= 4
+    report("Очистка: восстановление недолётов по доле гео, ограничение всплеска", ok,
+           f"ошибка восстановления {err_gap:.0%}/{err_nan:.0%}, всплеск ограничен: {capped}, лог {log}")
+
+
+def test_cleaning_improves_power():
+    """Всплески в истории раздувают MDE; ограничение всплесков возвращает мощность."""
+    p = simulate_panel(G=30, T=180, seed=31)
+    rng = np.random.default_rng(1)
+    for _ in range(25):
+        p.values[rng.integers(180), rng.integers(30)] *= rng.uniform(4, 8)
+    d_raw = gt.simulate_design(p, gt.assign_random(0.5), "tbr", test_len=28, n_draws=40, effects=(0.0,), seed=2)
+    c, _ = gt.clean_panel(p, cap_spikes=True)
+    d_cl = gt.simulate_design(c, gt.assign_random(0.5), "tbr", test_len=28, n_draws=40, effects=(0.0,), seed=2)
+    report("Очистка выбросов снижает MDE", d_cl["mde"] < 0.8 * d_raw["mde"], f"MDE {d_raw['mde']:.2%} → {d_cl['mde']:.2%}")
+
+
+def test_analysis_flags_gap_in_test():
+    p = simulate_panel(G=30, T=150, seed=41)
+    law = gt.assign_random(0.5)
+    treat = law.draw(p.geos, np.random.default_rng(3))
+    pre, post = _split(150, 28)
+    p = _inject(p, treat, post, 0.08)
+    j = np.where(treat)[0][0]
+    p.values[130:133, j] *= 0.1
+    r = gt.analyze_geo_test(p, p.geos[treat], law, p.dates[122], p.dates[149], n_perm=199)
+    flagged = bool(r["data_quality_test"]["gaps_in_test_treat"]) and any("Недолёты" in w for w in r["warnings"])
+    r2 = gt.analyze_geo_test(p, p.geos[treat], law, p.dates[122], p.dates[149], n_perm=199,
+                             exclude_dates=p.dates[130:133])
+    lo, hi = r2["randomization"]["ci_lift"]
+    report("Анализ: недолёт в тесте найден, после исключения дат lift ≈ истине", flagged and lo <= 0.08 <= hi,
+           f"lift до {r['estimate']['lift']:.1%}, после {r2['estimate']['lift']:.1%} (ДИ {lo:.1%}…{hi:.1%}, истина 8%)")
+
+
+# ======================================================================
+# Метрика, география, динамика
+# ======================================================================
+
+def _transactions(seed=0, days=120, geos=12, whales=True):
+    rng = np.random.default_rng(seed)
+    rows = []
+    d0 = pd.Timestamp("2026-01-01")
+    for d in range(days):
+        for g in range(geos):
+            n = rng.poisson(40 + 5 * g)
+            users = rng.integers(0, 5000, n)
+            v = rng.lognormal(3, 0.8, n)
+            if whales and rng.random() < 0.03:
+                v[0] *= 200
+            for u, x in zip(users, v):
+                rows.append((d0 + pd.Timedelta(days=d), f"r{g}", f"u{g}_{u}", x))
+    return pd.DataFrame(rows, columns=["date", "geo", "user", "revenue"])
+
+
+def test_metric_candidates_values():
+    df = _transactions(days=20, geos=3, whales=False)
+    act = df.groupby(["date", "geo"]).size().mul(10).rename("active").reset_index()
+    c = gt.metric_candidates_from_transactions(df, "date", "geo", "user", "revenue", active=act, thresholds=(50,))
+    sub = df[(df.date == df.date.min()) & (df.geo == "r1")]
+    per_user = sub.groupby("user").revenue.sum()
+    j = list(c["revenue"].geos).index("r1")
+    ok = abs(c["p75"].values[0, j] - per_user.quantile(0.75)) < 1e-9
+    ok = ok and abs(c["revenue"].values[0, j] - sub.revenue.sum()) < 1e-6
+    ok = ok and abs(c["share_payers"].values[0, j] - per_user.size / (len(sub) * 10)) < 1e-12
+    ok = ok and abs(c["share_over_50"].values[0, j] - (per_user > 50).sum() / (len(sub) * 10)) < 1e-12
+    ok = ok and np.nanmax(c["revenue_capped"].values) <= np.nanmax(c["revenue"].values)
+    report("Метрики-кандидаты: перцентили, доли, выручка = прямой расчёт pandas", ok,
+           f"p75 {c['p75'].values[0, j]:.3f} vs {per_user.quantile(0.75):.3f}")
+
+
+def test_noise_report_prefers_robust_metric_with_whales():
+    df = _transactions(seed=5, days=150, geos=16, whales=True)
+    c = gt.metric_candidates_from_transactions(df, "date", "geo", "user", "revenue")
+    rep = gt.metric_noise_report({k: c[k] for k in ("revenue", "revenue_capped", "payers", "p50")}, test_len=28, n_splits=150)
+    mde = dict(zip(rep.metric, rep.mde_proxy))
+    ok = mde["revenue_capped"] < 0.7 * mde["revenue"] and mde["payers"] < mde["revenue"]
+    report("Шумность метрик: ограниченная выручка и число платящих тише сырой выручки при «китах»", ok,
+           ", ".join(f"{k} {v:.1%}" for k, v in mde.items()))
+
+
+def test_history_shift():
+    p = simulate_panel(G=10, T=400, seed=51, weekly=0.2)
+    h = gt.metric_history_shift(p, window=28)
+    ok = h["weekday_amplitude"] > 0.25 and "yoy_last_window" in h and h["window_change_quantiles"][0.05] < 0
+    report("История метрики: недельный профиль, YoY, изменения окон", ok,
+           f"амплитуда недели {h['weekday_amplitude']:.0%}, 90% изменений окон {h['window_change_quantiles'][0.05]:+.1%}…{h['window_change_quantiles'][0.95]:+.1%}")
+
+
+def test_spillover_clusters():
+    geos = ["msk", "mo", "spb", "lo", "kzn", "ekb"]
+    lat = [55.75, 55.6, 59.94, 59.7, 55.79, 56.84]
+    lon = [37.62, 37.9, 30.31, 30.0, 49.12, 60.6]
+    flows = np.zeros((6, 6))
+    flows[4, 5] = 0.07  # Казань получает 7% заказов из Екатеринбурга
+    r = gt.spillover_clusters(geos, lat, lon, radius_km=60, flows=flows, volume=[50, 10, 20, 5, 8, 7])
+    m = r["mapping"]
+    ok = m["msk"] == m["mo"] and m["spb"] == m["lo"] and m["kzn"] == m["ekb"] and m["msk"] != m["spb"]
+    ok = ok and r["n_units"] == 3 and any(v > 0.3 for v in r["big_clusters"].values())
+    report("Перетекания: близкие гео и сильные потоки склеены", ok, f"{r['clusters']}")
+
+
+def test_merge_geos():
+    p = simulate_panel(G=4, T=30, seed=1)
+    m = gt.merge_geos(p, {"g00": "A", "g01": "A"})
+    report("Укрупнение гео суммирует ряды", np.allclose(m.values[:, list(m.geos).index("A")], p.values[:, :2].sum(1)),
+           f"{list(m.geos)}")
+
+
+def test_cluster_and_flags():
+    """Две группы гео с противоположными трендами + шумное гео + доминирующее гео."""
+    p = simulate_panel(G=24, T=180, seed=61, geo_noise=0.05)
+    t = np.arange(180) / 180
+    grp = np.arange(24) < 12
+    p.values[:, grp] *= (1 + 0.6 * t)[:, None]
+    p.values[:, ~grp] *= (1 - 0.3 * t)[:, None]
+    rng = np.random.default_rng(0)
+    p.values[:, 5] *= np.exp(rng.normal(0, 0.6, 180))   # шумное
+    p.values[:, 20] *= 40                                 # доминирующее
+    cl = gt.cluster_geos(p, k=2, features=("trend_rel", "corr_rest"), shape_components=0)
+    lab = np.array([cl["labels"][g] for g in p.geos])
+    purity = max(np.mean(lab[grp] == lab[grp][0]) + np.mean(lab[~grp] != lab[grp][0]), 0) / 2
+    fl = gt.flag_geos(gt.geo_profile(p))
+    ok = purity >= 0.9 and "noisy" in fl["flags"].get("g05", []) and "dominant" in fl["flags"].get("g20", [])
+    report("Кластеры по динамике и флаги (шумное, доминирующее)", ok,
+           f"чистота кластеров {purity:.0%}; флаги {dict(list(fl['flags'].items())[:4])}")
+
+
+def test_pairs_and_stratified_law():
+    p = simulate_panel(G=21, T=100, seed=71)
+    pr = gt.make_pairs(p)
+    law = gt.AssignmentLaw(rule="pairs", pairs=pr["pairs"])
+    t = law.draw(p.geos, np.random.default_rng(0))
+    strata = {g: i % 3 for i, g in enumerate(p.geos)}
+    ts = gt.assign_stratified(strata, 0.5).draw(p.geos, np.random.default_rng(1))
+    per = [ts[[i for i, g in enumerate(p.geos) if strata[g] == k]].sum() for k in range(3)]
+    ok = pr["n_pairs"] == 10 and len(pr["unpaired"]) == 1 and t.sum() == 10 and max(per) - min(per) <= 1
+    report("Пары (Trimmed Match) и стратифицированное назначение", ok, f"пар {pr['n_pairs']}, в тесте по стратам {per}")
+
+
+def test_bad_inputs():
+    errs = 0
+    try:
+        gt.GeoPanel.from_long(pd.DataFrame({"d": ["2026-01-01"] * 2, "g": ["a", "a"], "v": [1, 2]}), "d", "g", "v")
+    except ValueError:
+        errs += 1
+    try:
+        gt.metric_candidates_from_transactions(pd.DataFrame({"d": ["2026-01-01"], "g": ["a"], "u": [1], "v": [np.nan]}),
+                                               "d", "g", "u", "v")
+    except ValueError:
+        errs += 1
+    try:
+        gt.trimmed_match([1, 2, 3], [1, 0, 1])
+    except ValueError:
+        errs += 1
+    try:
+        gt.simulate_design(simulate_panel(G=6, T=40), gt.assign_random(0.5), test_len=28)
+    except ValueError:
+        errs += 1
+    report("Понятные ошибки на плохих данных (дубли, NaN, Δspend ≤ 0, короткая история)", errs == 4, f"{errs}/4")
+
+
+def test_weekly_panel():
+    p = simulate_panel(G=3, T=28, seed=1, start="2026-01-05")
+    p.values[3, 0] = np.nan
+    w = p.to_weekly()
+    ok = w.T == 4 and np.isnan(w.values[0, 0]) and abs(w.values[1, 1] - p.values[7:14, 1].sum()) < 1e-9
+    report("Дни → недели: неделя с пропуском = NaN", ok, f"{w}")
+
+
+def test_spillover_check_detects_leak():
+    p = simulate_panel(G=30, T=150, seed=81)
+    treat = np.zeros(30, bool)
+    treat[:10] = True
+    pre, post = _split(150, 28)
+    p = _inject(p, treat, post, 0.10)
+    near = p.geos[10:15]
+    p.values[np.ix_(post, np.arange(10, 15))] *= 1.06  # часть эффекта утекла в соседей
+    r = gt.spillover_check(p, p.geos[treat], p.geos[~treat], near, pre, post)
+    report("Проверка перетекания: соседний контроль «вырос»", r["near_control_vs_far"] > 0.03 and r["lift_vs_far"] > r["lift_vs_near"],
+           f"lift против далёких {r['lift_vs_far']:.1%}, против близких {r['lift_vs_near']:.1%}, соседи vs далёкие {r['near_control_vs_far']:+.1%}")
+
+
+if __name__ == "__main__":
+    import time
+    t0 = time.time()
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
+    failed = 0
+    for fn in tests:
+        try:
+            fn()
+        except AssertionError:
+            failed += 1
+        except Exception as e:  # noqa: BLE001
+            failed += 1
+            RESULTS.append((fn.__name__, False, f"ошибка: {e!r}"))
+    for name, ok, detail in RESULTS:
+        print(("OK  " if ok else "FAIL") + f"  {name}: {detail}")
+    print(f"\n{len(RESULTS) - failed if failed <= len(RESULTS) else 0} из {len(RESULTS)} проверок прошли, {time.time() - t0:.0f} с")
+    sys.exit(1 if failed else 0)

@@ -1,0 +1,6 @@
+{
+  "name": "geo-test-marketing",
+  "version": "1.0.0",
+  "description": "Гео-эксперименты для маркетинга: шумность метрики, перетекания, кластеры регионов, мощность и назначение гео (TBR как в Meridian GeoX, SC, SDID, Trimmed Match), оценка lift и iROAS, калибровка Meridian.",
+  "author": { "name": "ttyupina109-debug" }
+}
