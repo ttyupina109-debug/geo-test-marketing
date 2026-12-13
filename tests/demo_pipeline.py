@@ -3,6 +3,7 @@
 Сценарий: 40 регионов, 300 дней дневной выручки из транзакций; есть «киты», недолёт данных
 в двух регионах, регион-гигант, группа регионов с расходящимся трендом, пригород рядом
 с крупным городом. Тест holdback 4 недели, истинный lift +6% в тестовых регионах.
+Дизайн и анализ — Meridian GeoX (pip install meridian-geox), альтернативы и проверки — скил.
 """
 import sys
 import time
@@ -14,6 +15,7 @@ import pandas as pd
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / "skills/geo-test-marketing/scripts"))
 import geo_tools as gt  # noqa: E402
+import geox_tools as gx  # noqa: E402
 
 t0 = time.time()
 rng = np.random.default_rng(2026)
@@ -53,8 +55,9 @@ def make_transactions(lam, treat=None, effect=0.0):
             v = rng.lognormal(3.5, 0.9, n[j])
             whales = rng.random(n[j]) < 0.002
             v[whales] *= rng.uniform(30, 100, whales.sum())
+            # пул клиентов региона ~ 40 дней спроса: часть заказов — повторные
             rows.append(pd.DataFrame({"date": dates[d], "geo": geos[j],
-                                      "user": rng.integers(0, 10**9, n[j]), "revenue": v}))
+                                      "user": j * 10**7 + rng.integers(0, int(40 * size[j]) + 1, n[j]), "revenue": v}))
     return pd.concat(rows, ignore_index=True)
 
 
@@ -71,7 +74,13 @@ print("недолёты:", [(g["geo"], g["start"], g["days"]) for g in dq["gaps"
 print("всплесков:", len(dq["spikes"]), "| дат-выбросов:", dq["outlier_dates"][:5])
 
 print("\n== 1. Метрика")
-rep = gt.metric_noise_report({k: cands[k] for k in ("revenue", "revenue_capped", "orders", "payers", "p50", "log_revenue")},
+rw = gt.repeat_window_report(tx, "date", "geo", "user", windows=(7, 14, 30, 60), horizon=90, test_len=TEST)
+print("повторы новых клиентов:", {k: round(v, 3) for k, v in rw["repeat_within"].items()}, "|", rw["note"])
+for kind in ("calendar", "cohort"):
+    print(kind, "→", gt.maturity_plan(dates[T - TEST], dates[-1], window_days=rw["recommended_window"], data_lag_days=2,
+                                     cooldown_days=14, metric=kind)["note"])
+rep = gt.metric_noise_report({k: cands[k] for k in ("revenue", "revenue_capped", "orders", "payers", "p50",
+                                                    "log_revenue", "repeat_orders", "repeat_buyers")},
                              test_len=TEST, n_splits=150)
 print(rep[["metric", "additive", "cv_daily", "geo_noise", "mde_proxy"]].round(4).to_string(index=False))
 h = gt.metric_history_shift(rev, window=TEST)
@@ -94,30 +103,31 @@ fl = gt.flag_geos(cl["profile"])
 print("флаги:", fl["flags"])
 print("доля объёма под флагами:", {k: round(v, 3) for k, v in fl["volume_share_flagged"].items()})
 
-print("\n== 4. Дизайн")
+print("\n== 4. Дизайн (GeoX + альтернативы)")
 dominant = [g for g, f in fl["flags"].items() if "dominant" in f]
 drop = fl["drop_candidates"]
-strata = cl["labels"]
-base_law = gt.assign_random(0.5, control_only=dominant)
-strat_law = gt.assign_stratified(strata, 0.5, control_only=dominant)
+strat_law = gt.assign_stratified(cl["labels"], 0.3, control_only=dominant)
 reduced = capped.drop_geos(drop)
 variants = [
-    {"label": "TBR, случайно", "law": base_law, "method": "tbr"},
-    {"label": "TBR, страты", "law": strat_law, "method": "tbr"},
-    {"label": "SDID, страты", "law": strat_law, "method": "sdid", "n_draws": 15},
-    {"label": "TBR, страты, без флагнутых, выручка с ограничением", "law": strat_law, "method": "tbr", "panel": reduced},
-    {"label": "TBR, страты, выручка с ограничением", "law": strat_law, "method": "tbr", "panel": capped},
-    {"label": "TBR, страты, 6 недель", "law": strat_law, "method": "tbr", "test_len": 42},
+    {"label": "GeoX, страты, все гео", "panel": capped, "control_only": dominant},
+    {"label": "GeoX, страты, без флагнутых", "control_only": dominant},
+    {"label": "GeoX, случайно, без флагнутых", "rule": "random", "control_only": dominant},
+    {"label": "GeoX, страты, без флагнутых, 6 недель", "control_only": dominant, "test_len": 42},
+    {"label": "GeoX, страты, без флагнутых, сырая выручка", "panel": clean.drop_geos(drop), "control_only": dominant},
+    {"label": "DiD, страты, без флагнутых", "method": "did", "law": strat_law},
+    {"label": "SDID, страты, без флагнутых", "method": "sdid", "law": strat_law, "n_draws": 15},
 ]
-opt = gt.design_options(variants, clean, test_len=TEST, n_draws=40, n_windows=5, cost_per_incremental=1 / 3)
-print(opt[["label", "geos", "treat_volume_share", "mde", "mde_abs", "aa_bias", "budget"]].round(3).to_string(index=False))
-print("смещение A/A по окнам — предупреждение:", opt.loc[opt.warning.notna(), "label"].tolist())
-ch = gt.choose_assignment(reduced, strat_law, test_len=TEST, n_candidates=300, seed=3)
-print("назначено в тест:", len(ch["treat_geos"]), "| доля объёма", round(ch["treat_volume_share"], 3), "| порог R²", round(ch["r2_threshold"], 3))
+opt = gx.design_options(variants, reduced, test_len=TEST, n_draws=40, n_windows=5, cost_per_incremental=1 / 3,
+                        output_count=3)
+print(opt[["label", "geos", "treat_geos", "treat_volume_share", "mde", "aa_p", "aa_bias", "budget"]].round(3).to_string(index=False))
+best = gx.geox_design(reduced, TEST, control_only=dominant, output_count=3, cost_per_incremental=1 / 3)
+treat_units = best["treat_geos"]
+print("предупреждения:", dict(zip(opt.label[opt.warning.notna()], opt.warning[opt.warning.notna()])))
+print("GeoX: в тесте", len(treat_units), "гео:", treat_units)
 
 print("\n== 5. Тест и lift (истинный lift +6%)")
 units = {u: [g for g in geos if sp["mapping"].get(g, g) == u] for u in clean.geos}
-treat_raw = np.isin(geos, sum((units[u] for u in ch["treat_geos"]), []))
+treat_raw = np.isin(geos, sum((units[u] for u in treat_units), []))
 tx_all = make_transactions(lam, treat=treat_raw, effect=0.06)
 # недолёт в тестовом периоде в одном контрольном регионе
 cg = [g for g in geos if not treat_raw[geos.index(g)] and g not in dominant and g not in drop and g in clean.geos][3]
@@ -125,19 +135,27 @@ m = (tx_all.geo == cg) & tx_all.date.between(dates[T - 10], dates[T - 8])
 tx_all = tx_all.drop(tx_all[m].sample(frac=0.9, random_state=2).index)
 c_all = gt.metric_candidates_from_transactions(tx_all, "date", "geo", "user", "revenue")
 p_all = gt.merge_geos(c_all["revenue_capped"], sp["mapping"]).drop_geos(drop)
-cap_all, _ = gt.clean_panel(p_all, gaps=[g for g in gt.panel_quality_report(p_all)["gaps"]
-                                          if np.datetime64(g["end"]) < np.datetime64(dates[T - TEST].date())], impute="share")
+gaps_all = gt.panel_quality_report(p_all)["gaps"]
+cap_all, _ = gt.clean_panel(p_all, gaps=[g for g in gaps_all if np.datetime64(g["end"]) < np.datetime64(dates[T - TEST].date())],
+                            impute="share")
 ts, te = str(dates[T - TEST].date()), str(dates[-1].date())
-r = gt.analyze_geo_test(cap_all, ch["treat_geos"], ch["law"], ts, te, n_perm=300)
-print("lift:", round(r["estimate"]["lift"], 4), "| 90% ДИ:", tuple(round(x, 4) for x in r["randomization"]["ci_lift"]),
-      "| p:", round(r["randomization"]["p_value"], 3))
-print("плацебо во времени: lift", round(r["time_placebo"]["lift"], 4), "p =", round(r["time_placebo"]["p_value"], 3), "смещение окон", round(r["time_placebo"]["placebo_bias"], 4), "ДИ", tuple(round(x, 4) for x in r["time_placebo"]["ci_lift"]))
-print("недолёты в тесте:", r["data_quality_test"]["gaps_in_test_control"][:2])
-print("предупреждения:", r["warnings"])
-bad = [str(d) for d in pd.date_range(r["data_quality_test"]["gaps_in_test_control"][0]["start"],
-                                      r["data_quality_test"]["gaps_in_test_control"][0]["end"]).date] \
-    if r["data_quality_test"]["gaps_in_test_control"] else []
-r2 = gt.analyze_geo_test(cap_all, ch["treat_geos"], ch["law"], ts, te, n_perm=300, exclude_dates=bad)
-print("без дат сбоя: lift", round(r2["estimate"]["lift"], 4), "ДИ", tuple(round(x, 4) for x in r2["randomization"]["ci_lift"]))
-print("leave-one-out, разброс lift:", round(r2["leave_one_out"].lift.min(), 4), "…", round(r2["leave_one_out"].lift.max(), 4))
+bad = [str(d.date()) for g in gaps_all if np.datetime64(g["start"]) >= np.datetime64(ts)
+       for d in pd.date_range(g["start"], g["end"])]
+print("даты сбоя в тесте (исключаем во всех гео):", bad)
+res = gx.geox_analyze(cap_all, best["best"], ts, te, exclude_dates=bad)
+print(f"GeoX lift {res['percent_lift']:+.2%} (90% ДИ {res['percent_lift_ci'][0]:+.2%}…{res['percent_lift_ci'][1]:+.2%}), "
+      f"p = {res['p_value']:.3f}")
+# плацебо-метрика: категория, которую реклама не продвигала (тот же спрос, без эффекта)
+tx_pl = make_transactions(lam)
+pl = gt.metric_candidates_from_transactions(tx_pl, "date", "geo", "user", "revenue")["orders"]
+pl = gt.merge_geos(pl, sp["mapping"]).drop_geos(drop)
+v = gx.validity_checks(cap_all, best["best"], ts, te, main=res, exclude_dates=bad, n_perm=300,
+                       placebo_panels={"заказы другой категории": pl})
+pd.set_option("display.max_colwidth", 70)
+print(v["summary"][["check", "result", "status"]].to_string(index=False))
+rep_all = gt.merge_geos(c_all["repeat_orders"], sp["mapping"]).drop_geos(drop)
+rr = gx.geox_analyze(rep_all, best["best"], ts, te, exclude_dates=bad)
+print(f"повторные заказы (GeoX): lift {rr['percent_lift']:+.2%} "
+      f"({rr['percent_lift_ci'][0]:+.2%}…{rr['percent_lift_ci'][1]:+.2%}) — в календарной метрике эффект на повторы "
+      "клиентов из теста ещё не созрел")
 print(f"\n{time.time() - t0:.0f} с")

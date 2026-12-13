@@ -1,11 +1,16 @@
-"""Расчёты для скила geo-test-marketing: гео-эксперименты от выбора метрики до оценки lift.
+"""Расчёты для скила geo-test-marketing: всё, кроме самого TBR.
+
+Основной метод дизайна и анализа — TBR из библиотеки Meridian GeoX; мост к ней в geox_tools.py.
+Здесь: данные и их очистка, метрики (в том числе повторные заказы с окном созревания),
+география, динамика регионов, альтернативные методы (DiD, синтетический контроль, SDID,
+Trimmed Match) и проверки валидности (плацебо во времени и по регионам и др.).
 
 Импорт:
     import sys; sys.path.append("<путь к скилу>/scripts")
     from geo_tools import *
+    from geox_tools import *      # нужен pip install meridian-geox
 
-Зависимости: numpy, scipy, pandas. Ничего тяжёлого (jax, R) не требуется. Если установлен
-Meridian GeoX (`pip install meridian-geox`), его можно использовать для сверки (references/methods.md, раздел 7).
+Зависимости: numpy, scipy, pandas.
 
 Соглашения:
 - Данные — панель «дата × гео» (`GeoPanel`): строки — даты (дни или недели), столбцы — гео.
@@ -18,15 +23,17 @@ Meridian GeoX (`pip install meridian-geox`), его можно использо�
 
 Этапы скила и функции:
   0. Данные:     GeoPanel, panel_quality_report, clean_panel
-  1. Метрика:    metric_candidates_from_transactions, metric_noise_report, metric_history_shift
+  1. Метрика:    metric_candidates_from_transactions, cohort_repeat_panels, repeat_window_report,
+                 metric_noise_report, metric_history_shift, maturity_plan
   2. География:  spillover_clusters, merge_geos
   3. Динамика:   geo_profile, cluster_geos, flag_geos
-  4. Дизайн:     assign_random, assign_stratified, make_pairs, estimate_effect, trimmed_match,
-                 simulate_design, choose_assignment, design_options
-  5. Lift:       analyze_geo_test, randomization_test, time_placebo_test, leave_one_out,
-                 spillover_check, meridian_roi_prior
+  4. Дизайн:     (GeoX: geox_tools.geox_design, design_options); альтернативы: AssignmentLaw,
+                 make_pairs, estimate_effect, trimmed_match, simulate_design, choose_assignment
+  5. Lift:       (GeoX: geox_tools.geox_analyze, validity_checks); альтернативы: analyze_geo_test,
+                 randomization_test, time_placebo_test, fake_launch_test, pretrend_test,
+                 leave_one_out, spillover_check, incremental_spend, meridian_calibration_inputs
 
-Проверка формул: tests/test_geo_tools.py (сверка с statsmodels/scipy и симуляции с известным ответом).
+Проверка формул: tests/test_geo_tools.py (сверка со scipy/pandas, симуляции с известным ответом, проверки GeoX).
 """
 
 from __future__ import annotations
@@ -44,21 +51,22 @@ __all__ = [
     # 0. данные
     "panel_quality_report", "clean_panel",
     # 1. метрика
-    "metric_candidates_from_transactions", "metric_noise_report", "metric_history_shift",
+    "metric_candidates_from_transactions", "cohort_repeat_panels", "repeat_window_report", "maturity_plan",
+    "metric_noise_report", "metric_history_shift",
     # 2. география
     "haversine_km", "spillover_clusters", "merge_geos",
     # 3. динамика
     "geo_profile", "cluster_geos", "flag_geos",
     # 4. дизайн
     "AssignmentLaw", "assign_random", "assign_stratified", "make_pairs",
-    "tbr_fit", "synthetic_control_weights", "estimate_effect", "trimmed_match",
-    "simulate_design", "choose_assignment", "design_options", "mde_from_se",
+    "synthetic_control_weights", "estimate_effect", "trimmed_match",
+    "simulate_design", "choose_assignment", "mde_from_se",
     # 5. анализ
     "analyze_geo_test", "randomization_test", "time_placebo_test", "leave_one_out",
-    "spillover_check", "incremental_spend", "meridian_roi_prior",
+    "spillover_check", "incremental_spend", "pretrend_test", "fake_launch_test", "meridian_calibration_inputs",
 ]
 
-METHODS = ("tbr", "did", "sc", "sdid", "tm")
+METHODS = ("did", "sc", "sdid", "tm")  # TBR — через Meridian GeoX (geox_tools.py)
 
 
 # ======================================================================
@@ -393,8 +401,9 @@ def metric_candidates_from_transactions(df: pd.DataFrame, date: str, geo: str, u
                                         active: pd.DataFrame | None = None,
                                         thresholds: Sequence[float] = (),
                                         percentiles: Sequence[float] = (50, 75, 90),
-                                        cap_quantile: float = 0.99, min_payers: int = 20) -> dict:
-    """Из транзакций (дата, гео, пользователь, сумма) строит панели метрик-кандидатов.
+                                        cap_quantile: float = 0.99, min_payers: int = 20,
+                                        lookback_days: int | None = 90) -> dict:
+    """Из транзакций (дата, гео, пользователь, сумма; одна строка = один заказ) строит панели метрик-кандидатов.
 
     active — необязательная таблица (date, geo, active_users): знаменатель для долей платящих.
     Кандидаты:
@@ -408,6 +417,13 @@ def metric_candidates_from_transactions(df: pd.DataFrame, date: str, geo: str, u
       но эффект в ней — про «типичного» покупателя, а не про деньги);
     - share_payers (если есть active): доля платящих среди активных;
     - share_over_X: доля платящих с выручкой > X (среди активных, если есть active, иначе среди платящих).
+
+    - new_customers, repeat_orders, repeat_buyers (если lookback_days задан): новые покупатели (нет
+      заказа за lookback_days до этого дня), повторные заказы (у пользователя был заказ в более ранний
+      день в пределах lookback_days), уникальные повторные покупатели. Первые lookback_days истории —
+      NaN: там нельзя отличить нового покупателя от старого (цензура слева). Это «календарные»
+      метрики: считаются по дню заказа и созревают сразу; повторные покупки новых клиентов из теста
+      случатся позже — для них cohort_repeat_panels и окно созревания (repeat_window_report).
 
     Неаддитивные метрики (перцентили, доли, средние) дают lift в %, но не iROAS: учтите это при выборе.
     """
@@ -456,6 +472,31 @@ def metric_candidates_from_transactions(df: pd.DataFrame, date: str, geo: str, u
             p.values[have_day] = np.nan_to_num(p.values[have_day])
         p.meta["additive"] = meta_add.get(col, False)
         out[col] = p
+    if lookback_days is not None:
+        rep = _repeat_flags(d, date, geo, user, lookback_days)
+        start = d[date].min() + pd.Timedelta(days=lookback_days)
+        for name, col, how in (("new_customers", "is_new", "users"), ("repeat_orders", "is_repeat", "orders"),
+                               ("repeat_buyers", "is_repeat", "users")):
+            sub = rep[rep[col]]
+            ser = (sub.groupby([date, geo])["n_orders"].sum() if how == "orders"
+                   else sub.groupby([date, geo]).size()).rename(name).reset_index()
+            p = GeoPanel.from_long(ser, date, geo, name) if len(ser) else None
+            base = out["orders"]
+            vals = np.zeros_like(base.values)
+            if p is not None:
+                pos = {g: j for j, g in enumerate(p.geos)}
+                dpos = {dd: i for i, dd in enumerate(p.dates)}
+                for i, dd in enumerate(base.dates):
+                    if dd in dpos:
+                        for j, g in enumerate(base.geos):
+                            if g in pos:
+                                vals[i, j] = np.nan_to_num(p.values[dpos[dd], pos[g]])
+            vals[np.isnan(base.values)] = np.nan
+            vals[base.dates < np.datetime64(start.date(), "D")] = np.nan
+            q = GeoPanel(base.dates, base.geos, vals, name)
+            q.meta["additive"] = True
+            q.meta["censored_until"] = str(start.date())
+            out[name] = q
     payer_counts = out["payers"].values
     out["_info"] = {"cap_value": cap, "median_payers_per_geo_day": float(np.nanmedian(payer_counts)),
                     "warning": (f"Медиана платящих на гео-день {np.nanmedian(payer_counts):.0f} < {min_payers}: "
@@ -464,9 +505,146 @@ def metric_candidates_from_transactions(df: pd.DataFrame, date: str, geo: str, u
     return out
 
 
+def _repeat_flags(d: pd.DataFrame, date: str, geo: str, user: str, lookback_days: int | None) -> pd.DataFrame:
+    """Пользователь-день: число заказов, предыдущий и следующий день заказа, новый/повторный."""
+    ud = d.groupby([user, date, geo]).size().rename("n_orders").reset_index()
+    # если в один день заказы в разных гео — гео дня = гео первого заказа (по порядку строк)
+    ud = ud.sort_values([user, date]).drop_duplicates([user, date], keep="first") \
+        .merge(d.groupby([user, date]).size().rename("n_day").reset_index(), on=[user, date])
+    ud["n_orders"] = ud["n_day"]
+    ud = ud.drop(columns="n_day").sort_values([user, date]).reset_index(drop=True)
+    g = ud.groupby(user)[date]
+    ud["prev_day"] = g.shift(1)
+    ud["next_day"] = g.shift(-1)
+    gap = (ud[date] - ud["prev_day"]).dt.days
+    lb = np.inf if lookback_days is None else lookback_days
+    ud["is_repeat"] = gap.notna() & (gap <= lb)
+    ud["is_new"] = ~ud["is_repeat"]
+    return ud
+
+
+def cohort_repeat_panels(df: pd.DataFrame, date: str, geo: str, user: str, windows: Sequence[int] = (30,),
+                         cutoff=None, lookback_days: int = 90) -> dict:
+    """Повторные покупки новых клиентов по когортам «дата первого заказа × гео».
+
+    Для когорты дня d (новые покупатели: нет заказа за lookback_days до d) и окна W:
+    - cohort_size — новых покупателей;
+    - repeat_buyers_Wd — сколько из них сделали ещё заказ в (d, d + W] (в любом гео);
+    - repeat_orders_Wd — сколько заказов они сделали в (d, d + W];
+    - repeat_share_Wd — доля повторно купивших (неаддитивна).
+    Созревание: когорта дня d готова, только если d + W ≤ cutoff (по умолчанию — последняя дата
+    данных); незрелые даты — NaN, а не «нет повторов». Первые lookback_days истории — NaN (цензура).
+    Ловушка: реклама меняет и число, и состав новых клиентов — доля повторных может упасть просто
+    потому, что пришли «случайные» покупатели. Главной лучше брать аддитивный repeat_buyers_Wd
+    (повторные покупатели из когорт теста), а долю — как пояснение.
+    """
+    d = df[[date, geo, user]].copy()
+    d[date] = pd.to_datetime(d[date]).dt.normalize()
+    cutoff = pd.Timestamp(cutoff) if cutoff is not None else d[date].max()
+    ud = _repeat_flags(d, date, geo, user, lookback_days)
+    start = d[date].min() + pd.Timedelta(days=lookback_days)
+    coh = ud[ud.is_new].copy()
+    # все пользователь-дни для подсчёта заказов в окне
+    allud = ud[[user, date, "n_orders"]].rename(columns={date: "od", "n_orders": "k"})
+    m = coh[[user, date, geo]].merge(allud, on=user)
+    m["lag"] = (m["od"] - m[date]).dt.days
+    out: dict = {}
+    dates = pd.date_range(d[date].min(), d[date].max())
+    geos = sorted(d[geo].astype(str).unique())
+    size = coh.groupby([date, geo]).size().unstack().reindex(index=dates, columns=geos).fillna(0)
+    size.columns = size.columns.astype(str)
+    censor = dates < start
+    sz = size.to_numpy(float).copy()
+    sz[censor] = np.nan
+    out["cohort_size"] = GeoPanel(dates.values, geos, sz, "cohort_size", {"additive": True})
+    info = {"censored_until": str(start.date()), "cutoff": str(cutoff.date())}
+    for W in windows:
+        win = m[(m.lag > 0) & (m.lag <= W)]
+        buyers = win.drop_duplicates([user, date]).groupby([date, geo]).size().unstack()
+        orders = win.groupby([date, geo])["k"].sum().unstack()
+        immature = dates + pd.Timedelta(days=W) > cutoff
+        for name, tab in ((f"repeat_buyers_{W}d", buyers), (f"repeat_orders_{W}d", orders)):
+            tab = tab.reindex(index=dates, columns=geos).fillna(0) if tab is not None and len(tab) else \
+                pd.DataFrame(0.0, index=dates, columns=geos)
+            v = tab.to_numpy(float).copy()
+            v[censor | immature] = np.nan
+            out[name] = GeoPanel(dates.values, geos, v, name, {"additive": True, "window_days": W})
+        with np.errstate(invalid="ignore", divide="ignore"):
+            sh = out[f"repeat_buyers_{W}d"].values / np.where(sz > 0, sz, np.nan)
+        out[f"repeat_share_{W}d"] = GeoPanel(dates.values, geos, sh, f"repeat_share_{W}d",
+                                             {"additive": False, "window_days": W})
+        info[f"last_mature_cohort_{W}d"] = str((cutoff - pd.Timedelta(days=W)).date())
+    out["_info"] = info
+    return out
+
+
+def repeat_window_report(df: pd.DataFrame, date: str, geo: str, user: str,
+                         windows: Sequence[int] = (7, 14, 30, 60, 90), horizon: int | None = None,
+                         lookback_days: int = 90, capture_target: float = 0.7, test_len: int = 28) -> dict:
+    """Какое окно брать для повторных заказов: сколько повторов «успевает» случиться за W дней.
+
+    Берутся когорты новых клиентов, для которых виден весь horizon (по умолчанию max(windows)).
+    - repeat_within[W] — доля когорты с повторным заказом за W дней;
+    - capture[W] — какую часть повторов за horizon ловит окно W;
+    - median_days_to_repeat — медиана дней до второго заказа у повторивших в пределах horizon.
+    Рекомендация: наименьшее W с capture ≥ capture_target. Цена окна: итог теста будет готов через
+    W дней после окончания теста (и ещё задержка выгрузки), а последние W дней данных до среза в
+    дизайне не используются. Сравните окна и по шуму: metric_noise_report на панелях
+    cohort_repeat_panels(..., windows=...).
+    """
+    d = df[[date, geo, user]].copy()
+    d[date] = pd.to_datetime(d[date]).dt.normalize()
+    horizon = horizon or max(windows)
+    cutoff = d[date].max()
+    ud = _repeat_flags(d, date, geo, user, lookback_days)
+    start = d[date].min() + pd.Timedelta(days=lookback_days)
+    coh = ud[ud.is_new & (ud[date] >= start) & (ud[date] + pd.Timedelta(days=horizon) <= cutoff)]
+    if len(coh) < 100:
+        raise ValueError(f"Мало когорт с полным горизонтом {horizon} дн. ({len(coh)} клиентов): нужна более длинная история.")
+    t2 = (coh["next_day"] - coh[date]).dt.days
+    within = {W: float((t2 <= W).mean()) for W in sorted(set(windows) | {horizon})}
+    base = within[horizon]
+    capture = {W: (within[W] / base if base > 0 else float("nan")) for W in windows}
+    rec = next((W for W in sorted(windows) if capture[W] >= capture_target), max(windows))
+    rep = t2[t2 <= horizon]
+    return {"n_customers": int(len(coh)), "horizon": horizon, "repeat_within": within, "capture": capture,
+            "median_days_to_repeat": float(rep.median()) if len(rep) else float("nan"),
+            "recommended_window": rec,
+            "note": (f"Окно {rec} дн. ловит {capture[rec]:.0%} повторов за {horizon} дн. Итог теста длиной "
+                     f"{test_len} дн. по этой метрике — через {rec} дн. после окончания теста плюс задержка выгрузки.")}
+
+
+def maturity_plan(test_start, test_end, window_days: int = 0, data_lag_days: int = 0, cooldown_days: int = 0,
+                  metric: str = "calendar") -> dict:
+    """Когда метрика «соберётся» и можно читать результат.
+
+    metric="calendar" (заказы, выручка, повторные заказы по дню заказа): готово после теста + cooldown +
+      задержка выгрузки. Эффект на повторы новых клиентов из теста растянется после теста — для него
+      cooldown ≥ окна повторов или когортная метрика.
+    metric="cohort" (повторные покупки когорт теста в окне W): когорта последнего дня теста созреет
+      через W дней; итог — test_end + W + задержка. Промежуточный срез возможен только по созревшим
+      когортам (первые дни теста) — отметьте это как незапланированный взгляд.
+    """
+    ts, te = pd.Timestamp(test_start), pd.Timestamp(test_end)
+    if metric == "cohort":
+        ready = te + pd.Timedelta(days=window_days + data_lag_days)
+        analysis = (str(ts.date()), str(te.date()))
+        note = (f"Когорты {ts.date()}…{te.date()}, окно {window_days} дн.: данные до {(te + pd.Timedelta(days=window_days)).date()}, "
+                f"результат не раньше {ready.date()}.")
+    elif metric == "calendar":
+        ready = te + pd.Timedelta(days=cooldown_days + data_lag_days)
+        analysis = (str(ts.date()), str((te + pd.Timedelta(days=cooldown_days)).date()))
+        note = (f"Анализ {analysis[0]}…{analysis[1]} (тест + cooldown {cooldown_days} дн.), результат не раньше {ready.date()}.")
+        if window_days and cooldown_days < window_days:
+            note += f" Повторы клиентов из теста (окно {window_days} дн.) попадут лишь частично: cooldown < окна."
+    else:
+        raise ValueError("metric: calendar | cohort")
+    return {"analysis_dates": analysis, "result_ready": str(ready.date()), "note": note}
+
+
 def _random_split_noise(Y: np.ndarray, test_len: int, n_splits: int, rng: np.random.Generator,
                         share: float = 0.5, n_windows: int = 4, pre_len: int | None = None) -> np.ndarray:
-    """Относительная ошибка TBR-прогноза суммы за окно длины test_len для случайных разбиений гео
+    """Относительная ошибка прогноза суммы (в долях от контроля) за окно длины test_len для случайных разбиений гео
     на нескольких последних окнах истории (одни и те же разбиения для всех окон)."""
     T, G = Y.shape
     pre_len = pre_len or 3 * test_len
@@ -481,7 +659,7 @@ def _random_split_noise(Y: np.ndarray, test_len: int, n_splits: int, rng: np.ran
     for pre, post in wins:
         for m in masks:
             y, x = Y[:, m].sum(1), Y[:, ~m].sum(1)
-            a, b = _ols_nonneg(x[pre], y[pre])
+            a, b = _scale_fit(x[pre], y[pre])
             cf = a + b * x[post]
             if cf.sum() > 0:
                 errs.append((y[post].sum() - cf.sum()) / cf.sum())
@@ -497,7 +675,7 @@ def metric_noise_report(candidates: Mapping[str, GeoPanel], test_len: int = 28, 
     - acf1: автокорреляция суммы по дням (высокая → наблюдения не независимы, «n дней» обманчиво);
     - zero_share: доля нулевых гео-дней;
     - geo_noise: стандартное отклонение относительной ошибки прогноза суммы за окно test_len
-      по модели TBR «половина гео ↔ другая половина» на случайных разбиениях и n_windows
+      по прогнозу «половина гео ↔ другая половина» (доля от контроля) на случайных разбиениях и n_windows
       последних окнах истории (одинаковых для всех метрик). Общие колебания
       (сезонность, распродажи) сокращаются, остаётся то, что мешает гео-тесту;
     - mde_proxy: (z_{1−α/2} + z_мощности) × geo_noise — ориентир минимального lift при 50/50.
@@ -678,15 +856,15 @@ def merge_geos(panel: GeoPanel, mapping: Mapping[str, str]) -> GeoPanel:
 # 3. Динамика по гео: профиль, кластеры, аномалии
 # ======================================================================
 
-def _ols_nonneg(x: np.ndarray, y: np.ndarray) -> tuple[float, float]:
-    """y = a + b·x, b ≥ 0 (как в Meridian GeoX: отрицательная связь с контролем бессмысленна)."""
+def _scale_fit(x: np.ndarray, y: np.ndarray) -> tuple[float, float]:
+    """Прогноз y по x в долях: y ≈ k·x, k = Σy / Σx на обучающих датах (как в разности разностей).
+
+    Это диагностика для этапов 1–3 и для порога ререндомизации, а не метод оценки эффекта:
+    эффект по TBR считает Meridian GeoX (geox_tools.py). Возвращает (0, k), чтобы прогноз был a + k·x.
+    """
     ok = np.isfinite(x) & np.isfinite(y)
-    x, y = x[ok], y[ok]
-    xm, ym = x.mean(), y.mean()
-    sxx = ((x - xm) ** 2).sum()
-    b = ((x - xm) * (y - ym)).sum() / sxx if sxx > 1e-12 else 0.0
-    b = max(0.0, b)
-    return float(ym - b * xm), float(b)
+    sx = x[ok].sum()
+    return 0.0, float(y[ok].sum() / sx) if sx > 0 else 0.0
 
 
 def geo_profile(panel: GeoPanel, recent: int = 28, holdout_share: float = 1 / 3, weekly: bool = True) -> pd.DataFrame:
@@ -723,7 +901,7 @@ def geo_profile(panel: GeoPanel, recent: int = 28, holdout_share: float = 1 / 3,
         # прогноз по остальным — на неделях (дневной шум мелких гео не должен решать), если их ≥ 12
         yy, xx = (wk, wr) if weekly and len(wk) >= 12 else (y, rest)
         k_tr = int(len(yy) * (1 - holdout_share))
-        a, b = _ols_nonneg(xx[:k_tr], yy[:k_tr])
+        a, b = _scale_fit(xx[:k_tr], yy[:k_tr])
         res = yy[k_tr:] - (a + b * xx[k_tr:])
         var = yy[k_tr:].var()
         r2 = float(1 - (res ** 2).mean() / var) if var > 0 else float("nan")
@@ -1003,14 +1181,6 @@ def make_pairs(panel: GeoPanel, by: str = "volume", exclude: Sequence[str] = (),
 
 # ---------------- методы оценки ----------------
 
-def tbr_fit(y_treat: np.ndarray, x_control: np.ndarray, pre: np.ndarray) -> dict:
-    """Time-Based Regression: y_тест(t) = a + b·x_контроль(t) на предпериоде, b ≥ 0."""
-    a, b = _ols_nonneg(x_control[pre], y_treat[pre])
-    pred = a + b * x_control
-    res = (y_treat - pred)[pre]
-    return {"a": a, "b": b, "pred": pred, "rmse_pre": float(np.sqrt(np.mean(res ** 2)))}
-
-
 def _proj_simplex(v: np.ndarray) -> np.ndarray:
     u = np.sort(v)[::-1]
     css = np.cumsum(u)
@@ -1059,12 +1229,11 @@ def _prep_rows(Y: np.ndarray, pre: np.ndarray, post: np.ndarray, cols: np.ndarra
 
 
 def estimate_effect(Y: np.ndarray, treat: np.ndarray, control: np.ndarray, pre: np.ndarray, post: np.ndarray,
-                    method: str = "tbr", pairs: np.ndarray | None = None, trim_rate: float | None = None) -> dict:
+                    method: str = "did", pairs: np.ndarray | None = None, trim_rate: float | None = None) -> dict:
     """Эффект на суммарную метрику тестовых гео за период post.
 
     Y: T × G; treat/control: булевы маски гео; pre/post: булевы маски дат.
     Методы:
-    - "tbr": Time-Based Regression на суммах групп (Meridian GeoX, Kerman et al. 2017);
     - "did": разность разностей в долях: контрфакт = контроль × (тест/контроль на предпериоде);
     - "sc": синтетический контроль — выпуклая комбинация контрольных гео (каждое приведено к
       масштабу суммы теста), без сдвига (Abadie et al. 2010);
@@ -1081,13 +1250,7 @@ def estimate_effect(Y: np.ndarray, treat: np.ndarray, control: np.ndarray, pre: 
         raise ValueError("Мало полных дат в предпериоде или тесте.")
     y = Y[:, treat].sum(1)
     out: dict = {"method": method}
-    if method == "tbr":
-        x = Y[:, control].sum(1)
-        f = tbr_fit(y, x, pre)
-        cf = f["pred"]
-        out.update(a=f["a"], b=f["b"])
-        rmse = f["rmse_pre"]
-    elif method == "did":
+    if method == "did":
         x = Y[:, control].sum(1)
         k = y[pre].sum() / x[pre].sum()
         cf = k * x
@@ -1248,19 +1411,19 @@ def _windows(T: int, test_len: int, pre_len: int, n_windows: int, step: int) -> 
 
 
 def _r2_out_of_sample(Y: np.ndarray, treat: np.ndarray, control: np.ndarray, rows: np.ndarray, val_len: int) -> float:
-    """R² прогноза TBR на последних val_len датах предпериода (обучение на предыдущих)."""
+    """R² прогноза в долях от контроля на последних val_len датах предпериода (обучение на предыдущих)."""
     idx = np.where(rows & _complete_rows(Y[:, treat | control]))[0]
     if len(idx) < val_len + 7:
         return float("nan")
     tr, va = idx[:-val_len], idx[-val_len:]
     y, x = Y[:, treat].sum(1), Y[:, control].sum(1)
-    a, b = _ols_nonneg(x[tr], y[tr])
+    a, b = _scale_fit(x[tr], y[tr])
     res = y[va] - (a + b * x[va])
     v = y[va].var()
     return float(1 - (res ** 2).mean() / v) if v > 0 else float("nan")
 
 
-def simulate_design(panel: GeoPanel, law: AssignmentLaw, method: str = "tbr", test_len: int = 28,
+def simulate_design(panel: GeoPanel, law: AssignmentLaw, method: str = "did", test_len: int = 28,
                     pre_len: int | None = None, n_windows: int = 6, n_draws: int = 50, step: int | None = None,
                     effects: Sequence[float] = (0.0, 0.02, 0.05, 0.1), alpha: float = 0.1, power: float = 0.8,
                     seed: int = 0, cost_per_incremental: float | None = None) -> dict:
@@ -1359,7 +1522,7 @@ def choose_assignment(panel: GeoPanel, law: AssignmentLaw, test_len: int = 28, n
                       accept_top: float = 0.2, seed: int = 0) -> dict:
     """Выбор конкретного назначения через ререндомизацию (Morgan & Rubin 2012).
 
-    1) n_candidates назначений из law; 2) у каждого — R² прогноза TBR на последних test_len
+    1) n_candidates назначений из law; 2) у каждого — R² прогноза в долях от контроля на последних test_len
     датах истории; 3) порог = квантиль R² уровня 1 − accept_top; 4) итоговое назначение —
     СЛУЧАЙНОЕ из прошедших порог (а не лучшее). Порог записывается в law.min_r2, и тот же закон
     используется в анализе (randomization_test): плацебо-назначения проходят тот же фильтр,
@@ -1388,27 +1551,6 @@ def choose_assignment(panel: GeoPanel, law: AssignmentLaw, test_len: int = 28, n
             "treat_volume_share": float(vol[treat].sum() / vol[treat | law.control_mask(panel.geos, treat)].sum())}
 
 
-def design_options(variants: Sequence[Mapping], panel: GeoPanel | None = None, **sim_kw) -> pd.DataFrame:
-    """Таблица вариантов дизайна: каждый вариант — dict с ключами
-    label, law, method, test_len и (необязательно) panel (например, очищенная панель или другая
-    метрика). Остальные параметры simulate_design — через sim_kw. Сортировка по MDE.
-    """
-    rows = []
-    for v in variants:
-        p = v.get("panel", panel)
-        kw = {**sim_kw, **{k: v[k] for k in ("test_len", "pre_len", "n_draws", "n_windows") if k in v}}
-        try:
-            r = simulate_design(p, v["law"], v.get("method", "tbr"), **kw)
-            rows.append({"label": v.get("label", ""), "method": r["method"], "rule": r["rule"],
-                         "test_len": r["test_len"], "geos": p.G, "treat_volume_share": r["treat_volume_share"],
-                         "mde": r["mde"], "mde_abs": r["mde_abs"], "aa_bias": r["aa_bias"],
-                         "fpr_naive": r["fpr_naive"], "budget": r.get("budget"),
-                         "warning": r.get("warning")})
-        except ValueError as ex:
-            rows.append({"label": v.get("label", ""), "method": v.get("method"), "warning": str(ex)})
-    return pd.DataFrame(rows).sort_values("mde", na_position="last").reset_index(drop=True)
-
-
 # ======================================================================
 # 5. Анализ теста
 # ======================================================================
@@ -1417,7 +1559,7 @@ def _stat_parts(Y: np.ndarray, treat: np.ndarray, control: np.ndarray, pre: np.n
                 method: str, real_treat: np.ndarray, pairs: np.ndarray | None) -> tuple[float, float, float, float]:
     """Разложение эффекта на часть из «реально тестовых» гео (b) и остальное (a):
     effect(δ) = a + b/(1+δ), если значения реально тестовых гео в post делятся на (1+δ).
-    Для tbr/did/sc/sdid веса зависят только от предпериода, поэтому эффект линеен по Y[post].
+    Для did/sc/sdid веса зависят только от предпериода, поэтому эффект линеен по Y[post].
     Возвращает (a, b, масштаб шума предпериода, контрфакт при δ=0).
     """
     r0 = estimate_effect(Y, treat, control, pre, post, method, pairs=pairs)
@@ -1432,7 +1574,7 @@ def _stat_parts(Y: np.ndarray, treat: np.ndarray, control: np.ndarray, pre: np.n
 
 
 def randomization_test(panel: GeoPanel, treat_geos: Sequence[str], law: AssignmentLaw, pre: np.ndarray,
-                       post: np.ndarray, method: str = "tbr", n_perm: int = 500, conf: float = 0.9,
+                       post: np.ndarray, method: str = "did", n_perm: int = 500, conf: float = 0.9,
                        lift_grid: Sequence[float] | None = None, seed: int = 0) -> dict:
     """Рандомизационный тест для гео-эксперимента с интервалом обращением теста.
 
@@ -1499,7 +1641,7 @@ def randomization_test(panel: GeoPanel, treat_geos: Sequence[str], law: Assignme
 
 
 def time_placebo_test(panel: GeoPanel, treat_geos: Sequence[str], control_geos: Sequence[str], pre: np.ndarray,
-                      post: np.ndarray, method: str = "tbr", conf: float = 0.9, step: int = 7,
+                      post: np.ndarray, method: str = "did", conf: float = 0.9, step: int = 7,
                       pre_len: int | None = None, pairs: Mapping[str, int] | None = None,
                       min_windows: int = 19) -> dict:
     """Плацебо во времени: тот же дизайн (те же гео) на прошлых окнах той же длины.
@@ -1544,7 +1686,7 @@ def time_placebo_test(panel: GeoPanel, treat_geos: Sequence[str], control_geos: 
 
 
 def leave_one_out(panel: GeoPanel, treat_geos: Sequence[str], control_geos: Sequence[str], pre: np.ndarray,
-                  post: np.ndarray, method: str = "tbr", top: int = 10) -> pd.DataFrame:
+                  post: np.ndarray, method: str = "did", top: int = 10) -> pd.DataFrame:
     """Устойчивость: оценка lift без каждого из крупнейших тестовых и контрольных гео."""
     Y = panel.values
     treat, control = panel.mask(treat_geos), panel.mask(control_geos)
@@ -1565,7 +1707,7 @@ def leave_one_out(panel: GeoPanel, treat_geos: Sequence[str], control_geos: Sequ
 
 
 def spillover_check(panel: GeoPanel, treat_geos: Sequence[str], control_geos: Sequence[str],
-                    near_control: Sequence[str], pre: np.ndarray, post: np.ndarray, method: str = "tbr") -> dict:
+                    near_control: Sequence[str], pre: np.ndarray, post: np.ndarray, method: str = "did") -> dict:
     """Перетекание после теста: lift против «близких» контрольных гео и против «далёких».
 
     Если близкий контроль тоже получил часть эффекта (или потерял продажи в пользу теста),
@@ -1590,19 +1732,19 @@ def incremental_spend(spend: GeoPanel, treat_geos: Sequence[str], control_geos: 
     """Дополнительный расход в тестовых гео за тест.
 
     holdback (в тесте реклама включена, в контроле её нет) — весь расход теста;
-    heavy_up / go_dark — факт минус ожидаемый расход по TBR на расходах контроля
+    heavy_up / go_dark — факт минус ожидаемый расход по расходам контроля (в долях, как DiD)
     (для go_dark получится отрицательное число: эффект тоже будет отрицательным).
     """
     Y = spend.values
     t, c = spend.mask(treat_geos), spend.mask(control_geos)
     if experiment == "holdback":
         return float(np.nansum(Y[np.ix_(post, t)]))
-    r = estimate_effect(Y, t, c, pre, post, "tbr")
+    r = estimate_effect(Y, t, c, pre, post, "did")
     return float(r["effect"])
 
 
 def analyze_geo_test(panel: GeoPanel, treat_geos: Sequence[str], law: AssignmentLaw, test_start, test_end,
-                     pre_start=None, pre_end=None, method: str = "tbr", cooldown_end=None,
+                     pre_start=None, pre_end=None, method: str = "did", cooldown_end=None,
                      exclude_dates: Sequence = (), spend: GeoPanel | None = None, experiment: str = "heavy_up",
                      conf: float = 0.9, n_perm: int = 500, seed: int = 0) -> dict:
     """Полный разбор гео-теста: оценка, рандомизационный тест, плацебо во времени, качество данных,
@@ -1646,6 +1788,11 @@ def analyze_geo_test(panel: GeoPanel, treat_geos: Sequence[str], law: Assignment
         "spikes_in_test": [s for s in dq["spikes"] if np.datetime64(s["date"]) >= ts]}
     if method != "tm":
         out["leave_one_out"] = leave_one_out(p, treat_geos, ctrl_geos, pre, post, method, top=5)
+        out["fake_launch"] = fake_launch_test(p, treat_geos, ctrl_geos, ts, int(post.sum()), method)
+    try:
+        out["pretrend"] = pretrend_test(p, treat_geos, ctrl_geos, pre, test_len=int(post.sum()))
+    except ValueError as ex:
+        out["pretrend"] = {"error": str(ex)}
     if spend is not None:
         ds = incremental_spend(spend, treat_geos, ctrl_geos, spend.date_mask(pre_start, pe),
                                spend.date_mask(ts, te), experiment)
@@ -1669,18 +1816,94 @@ def analyze_geo_test(panel: GeoPanel, treat_geos: Sequence[str], law: Assignment
     return out
 
 
-def meridian_roi_prior(iroas: float, ci: tuple[float, float], conf: float = 0.9) -> dict:
-    """Параметры логнормального априорного ROI для калибровки Meridian по результату гео-теста.
+def pretrend_test(panel: GeoPanel, treat_geos: Sequence[str], control_geos: Sequence[str], pre: np.ndarray,
+                  test_len: int = 28, weekly: bool = True, n_perm: int = 300, seed: int = 0) -> dict:
+    """Пре-тренды: расходились ли тест и контроль до запуска.
 
-    mu = log(iROAS), sigma — из ширины интервала на лог-шкале. Meridian принимает только
-    положительный ROI: при iROAS ≤ 0 или интервале, задевающем 0, калибровать этим тестом нельзя
-    (так же отказывает CalibrationBuilder в Meridian GeoX). Heavy-up измеряет отдачу дополнительного
-    расхода, а не средний ROI канала — используйте holdback / go-dark.
+    Ряд r(t) = log(сумма теста / сумма контроля) на предпериоде (по неделям, если weekly и данные
+    дневные) и его наклон по времени. drift_per_test — на сколько отношение «уезжает» само за срок теста:
+    сравнивайте с ожидаемым эффектом.
+
+    p_value — перестановочный: тот же наклон для n_perm случайных разбиений тех же гео (столько же в тесте)
+    и доля разбиений с наклоном не меньше по модулю. Ошибка Ньюи–Уэста (se, p_value_hac) дана для справки:
+    на ~20 недельных точках она занижена, и в A/A HAC даёт 20–27% ложных находок при α = 0,1, а
+    перестановка — около 10% (tests/test_geo_tools.py).
     """
-    lo, hi = ci
+    Y = panel.values
+    t, c = panel.mask(treat_geos), panel.mask(control_geos)
+    rows = pre & _complete_rows(Y[:, t | c])
+    Z = Y[rows][:, t | c]
+    zt = t[t | c]
+    weekly = bool(weekly and panel.meta.get("freq", "D") == "D" and len(Z) >= 8 * 7)
+    step = 7 if weekly else 1
+
+    def series(mask):
+        yt, yc = Z[:, mask].sum(1), Z[:, ~mask].sum(1)
+        if weekly:
+            yt, yc = _weekly_sums(yt), _weekly_sums(yc)
+        return np.log(np.maximum(yt, 1e-12) / np.maximum(yc, 1e-12))
+
+    r = series(zt)
+    n = len(r)
+    if n < 6:
+        raise ValueError("Мало точек предпериода для проверки трендов.")
+    x = np.arange(n, dtype=float)
+    X = np.column_stack([np.ones(n), x])
+    beta = np.linalg.lstsq(X, r, rcond=None)[0]
+    xc = (x - x.mean()) / np.sum((x - x.mean()) ** 2)
+    rng = np.random.default_rng(seed)
+    ref = np.array([xc @ series(rng.permutation(zt)) for _ in range(n_perm)])
+    p_perm = float((1 + np.sum(np.abs(ref) >= abs(beta[1]) - 1e-15)) / (n_perm + 1))
+    e = r - X @ beta
+    L = int(math.floor(4 * (n / 100) ** (2 / 9))) + 1
+    XtX_inv = np.linalg.inv(X.T @ X)
+    S = (X * e[:, None]).T @ (X * e[:, None])
+    for lag in range(1, L + 1):
+        w = 1 - lag / (L + 1)
+        G_ = (X[lag:] * e[lag:, None]).T @ (X[:-lag] * e[:-lag, None])
+        S += w * (G_ + G_.T)
+    V = XtX_inv @ S @ XtX_inv
+    se = float(math.sqrt(max(V[1, 1], 0)))
+    zst = beta[1] / se if se > 0 else 0.0
+    return {"slope_per_period": float(beta[1]), "se": se, "p_value": p_perm,
+            "p_value_hac": float(2 * stats.t.sf(abs(zst), n - 2)), "n_perm": n_perm,
+            "drift_per_test": float(math.expm1(beta[1] * test_len / step)), "n_points": n, "hac_lags": L,
+            "period": "неделя" if step == 7 else "период данных"}
+
+
+def fake_launch_test(panel: GeoPanel, treat_geos: Sequence[str], control_geos: Sequence[str], test_start,
+                     test_len: int = 28, method: str = "did", shifts: Sequence[int] | None = None,
+                     pairs: Mapping[str, int] | None = None) -> pd.DataFrame:
+    """Фейковый запуск: «тест» в прошлом (start − shift) на тех же гео и только на данных до реального
+    старта. Эффект должен быть ≈ 0; систематически ненулевой — модель контрфакта смещена на этих гео.
+    Для дизайна GeoX то же делает geox_tools.validity_checks (сам GeoX на фейковом окне)."""
+    ts = np.datetime64(test_start, "D")
+    hist = panel.subset(end=str(ts - np.timedelta64(1, "D")))
+    shifts = shifts or (test_len, 2 * test_len, 3 * test_len)
+    t, c = hist.mask(treat_geos), hist.mask(control_geos)
+    pa = np.array([(pairs or {}).get(g, -1) for g in hist.geos]) if pairs else None
+    rows = []
+    for sh in shifts:
+        fs = ts - np.timedelta64(int(sh), "D")
+        post = hist.date_mask(fs, fs + np.timedelta64(test_len - 1, "D"))
+        pre = hist.dates < fs
+        if pre.sum() < 2 * test_len or post.sum() < test_len // 2:
+            continue
+        r = estimate_effect(hist.values, t, c, pre, post, method, pairs=pa)
+        rows.append({"fake_start": str(fs), "lift": r["lift"], "effect": r["effect"]})
+    return pd.DataFrame(rows)
+
+
+def meridian_calibration_inputs(iroas: float, iroas_ci: tuple[float, float], total_spend: float,
+                                start, end, conf: float = 0.9, kpi_type: str = "revenue") -> dict:
+    """Аргументы для CalibrationBuilder.with_incrementality_experiment_result в Meridian — для
+    результатов альтернативных методов скила (для GeoX есть with_meridian_geox_experiment_result,
+    geox_tools.meridian_calibration). SE = ширина интервала / (2·z). Отказ при iROAS ≤ 0 или интервале,
+    задевающем 0: Meridian такой результат не примет."""
+    lo, hi = iroas_ci
     if iroas <= 0 or lo <= 0:
-        return {"ok": False, "reason": "iROAS ≤ 0 или интервал включает 0: результат не подходит для ROI-приора."}
-    z = _z(1 - (1 - conf) / 2)
-    sigma = (math.log(hi) - math.log(lo)) / (2 * z)
-    return {"ok": True, "mu": math.log(iroas), "sigma": sigma,
-            "code": f"tfp.distributions.LogNormal({math.log(iroas):.4f}, {sigma:.4f})"}
+        return {"ok": False, "reason": "iROAS ≤ 0 или интервал включает 0: для калибровки ROI не подходит."}
+    se = (hi - lo) / (2 * _z(1 - (1 - conf) / 2))
+    return {"ok": True, "point_estimates": float(iroas), "standard_errors": float(se),
+            "experiment_total_spends": float(total_spend), "experiment_start_dates": str(start),
+            "experiment_end_dates": str(end), "experiment_kpi_types": kpi_type}
