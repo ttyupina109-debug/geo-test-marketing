@@ -38,6 +38,7 @@ Trimmed Match) и проверки валидности (плацебо во в�
 
 from __future__ import annotations
 
+import hashlib
 import math
 from dataclasses import dataclass, field
 from typing import Callable, Mapping, Sequence
@@ -49,7 +50,7 @@ from scipy import optimize, stats
 __all__ = [
     "GeoPanel",
     # 0. данные
-    "panel_quality_report", "clean_panel",
+    "panel_quality_report", "clean_panel", "analysis_coverage",
     # 1. метрика
     "metric_candidates_from_transactions", "cohort_repeat_panels", "repeat_window_report", "maturity_plan",
     "metric_noise_report", "metric_history_shift",
@@ -86,6 +87,9 @@ class GeoPanel:
         self.values = np.array(values, dtype=float)
         self.name = name
         self.meta = dict(meta or {})
+        self.values[~np.isfinite(self.values)] = np.nan
+        if np.isnat(self.dates).any():
+            raise ValueError("Панель содержит пустые даты.")
         if self.values.shape != (len(self.dates), len(self.geos)):
             raise ValueError(f"values должен быть {len(self.dates)} × {len(self.geos)}, а он {self.values.shape}.")
         if len(np.unique(self.geos)) != len(self.geos):
@@ -106,23 +110,26 @@ class GeoPanel:
         freq: "D" (дни) или "W" (недели, дата = понедельник). Пропущенные даты становятся NaN.
         Пустые значения не превращаются в 0: решите это явно до вызова.
         """
+        if freq not in ("D", "W") or duplicates not in ("error", "sum", "mean"):
+            raise ValueError("freq: D | W; duplicates: error | sum | mean.")
         d = df[[date, geo, value]].copy()
+        if d.empty or d[[date, geo]].isna().any().any():
+            raise ValueError("Нужна непустая таблица без пустых ключей даты и гео.")
         d[date] = pd.to_datetime(d[date]).dt.normalize()
+        d[value] = pd.to_numeric(d[value]).replace([np.inf, -np.inf], np.nan)
         if freq == "W":
             d[date] = d[date] - pd.to_timedelta(d[date].dt.weekday, unit="D")
         dup = d.duplicated([date, geo]).sum()
         if dup and duplicates == "error" and freq == "D":
             raise ValueError(f"{dup} повторов (дата, гео). Если это части дня — duplicates='sum'; если дубли "
                              "выгрузки — удалите их; иначе выясните причину.")
-        how = "mean" if duplicates == "mean" else "sum"
-        wide = d.pivot_table(index=date, columns=geo, values=value, aggfunc=how, dropna=False)
-        if freq == "W":
-            counts = d.pivot_table(index=date, columns=geo, values=value, aggfunc="count", dropna=False)
-            wide = wide.where(counts > 0)
+        grouped = d.groupby([date, geo], observed=True)[value]
+        values = grouped.mean() if duplicates == "mean" else grouped.sum(min_count=1)
+        wide = values.unstack(geo)
         step = "7D" if freq == "W" else "D"
         full = pd.date_range(wide.index.min(), wide.index.max(), freq=step)
         wide = wide.reindex(full)
-        p = cls(wide.index.values, wide.columns.astype(str), wide.to_numpy(dtype=float), name or value)
+        p = cls(wide.index.values, wide.columns.astype(str), wide.to_numpy(dtype=float, na_value=np.nan), name or value)
         p.meta["duplicates_merged"] = int(dup) if duplicates != "error" else 0
         p.meta["freq"] = freq
         return p
@@ -193,6 +200,29 @@ class GeoPanel:
 
 def _complete_rows(Y: np.ndarray) -> np.ndarray:
     return ~np.isnan(Y).any(axis=1)
+
+
+def analysis_coverage(panel: GeoPanel, geos: Sequence[str], test_start, test_end,
+                      exclude_dates: Sequence = ()) -> dict:
+    """Покрытие планового календаря, включая даты за пределами выгрузки."""
+    start, end = np.datetime64(test_start, "D"), np.datetime64(test_end, "D")
+    if np.isnat(start) or np.isnat(end) or end < start:
+        raise ValueError("Укажите корректные даты начала и конца теста.")
+    expected = pd.date_range(str(start), str(end), freq="W-MON" if panel.meta.get("freq") == "W" else "D")
+    if expected.empty or not len(geos):
+        raise ValueError("В плановом периоде нет дат или не заданы гео.")
+    frame = panel.to_frame().reindex(expected)[list(map(str, geos))]
+    excluded = expected.isin(pd.to_datetime(list(exclude_dates)))
+    missing = frame.isna() & ~excluded[:, None]
+    used = ~excluded & ~missing.any(axis=1).to_numpy()
+    return {
+        "expected_dates": len(expected),
+        "used_dates": [str(d.date()) for d in expected[used]],
+        "excluded_dates": [str(d.date()) for d in expected[excluded]],
+        "missing_dates": [str(d.date()) for d in expected[missing.any(axis=1)]],
+        "missing_by_geo": {g: int(n) for g, n in missing.sum().items() if n},
+        "complete": bool(used.all()),
+    }
 
 
 def _robust_z(x: np.ndarray) -> np.ndarray:
@@ -471,6 +501,8 @@ def metric_candidates_from_transactions(df: pd.DataFrame, date: str, geo: str, u
             have_day = ~np.isnan(p.values).all(1)
             p.values[have_day] = np.nan_to_num(p.values[have_day])
         p.meta["additive"] = meta_add.get(col, False)
+        if col == "revenue":
+            p.meta["outcome_type"] = "revenue"
         out[col] = p
     if lookback_days is not None:
         rep = _repeat_flags(d, date, geo, user, lookback_days)
@@ -1084,6 +1116,8 @@ class AssignmentLaw:
     max_treat_volume: float | None = None
     min_r2: float | None = None
     max_tries: int = 200
+    balance_periods: int | None = None
+    balance_signature: str | None = None
 
     def draw(self, geos: Sequence[str], rng: np.random.Generator, volume: np.ndarray | None = None) -> np.ndarray:
         """Одно назначение: маска гео в тесте (False для контроля и исключённых)."""
@@ -1117,6 +1151,8 @@ class AssignmentLaw:
                     idx = np.where(pid == k)[0]
                     if len(idx) != 2:
                         raise ValueError(f"Пара {k}: {len(idx)} гео, нужно 2.")
+                    if not elig[idx].all():
+                        raise ValueError(f"Пара {k} содержит исключённое или закреплённое в контроле гео.")
                     m[idx[rng.integers(2)]] = True
             else:
                 raise ValueError("rule: random | stratified | pairs")
@@ -1244,6 +1280,8 @@ def estimate_effect(Y: np.ndarray, treat: np.ndarray, control: np.ndarray, pre: 
     Возвращает effect (абсолютный), counterfactual (сумма), lift, rmse_pre (масштаб шума на
     предпериоде), series (по датам post: факт, контрфакт).
     """
+    if not treat.any() or not control.any() or (treat & control).any() or (pre & post).any():
+        raise ValueError("Нужны непересекающиеся группы и периоды; обе группы должны содержать гео.")
     used = treat | control
     pre, post = _prep_rows(Y, pre, post, np.where(used)[0])
     if pre.sum() < 3 or post.sum() < 1:
@@ -1252,7 +1290,10 @@ def estimate_effect(Y: np.ndarray, treat: np.ndarray, control: np.ndarray, pre: 
     out: dict = {"method": method}
     if method == "did":
         x = Y[:, control].sum(1)
-        k = y[pre].sum() / x[pre].sum()
+        baseline = x[pre].sum()
+        if baseline <= 0:
+            raise ValueError("Для DiD в долях нужна положительная сумма контроля до теста.")
+        k = y[pre].sum() / baseline
         cf = k * x
         rmse = float(np.sqrt(np.mean((y - cf)[pre] ** 2)))
         out.update(scale=k)
@@ -1518,13 +1559,23 @@ def _draw_accepted(law: AssignmentLaw, panel: GeoPanel, rng: np.random.Generator
     raise ValueError(f"За 500 попыток не нашлось назначения с R² ≥ {law.min_r2}: снизьте порог.")
 
 
+def _balance_signature(panel: GeoPanel, rows: np.ndarray) -> str:
+    digest = hashlib.sha256()
+    digest.update(repr(list(panel.geos)).encode("utf-8"))
+    digest.update(panel.dates[rows].astype("<i8").tobytes())
+    values = panel.values[rows].astype("<f8")
+    values[np.isnan(values)] = np.nan
+    digest.update(values.tobytes())
+    return digest.hexdigest()
+
+
 def choose_assignment(panel: GeoPanel, law: AssignmentLaw, test_len: int = 28, n_candidates: int = 500,
                       accept_top: float = 0.2, seed: int = 0) -> dict:
     """Выбор конкретного назначения через ререндомизацию (Morgan & Rubin 2012).
 
     1) n_candidates назначений из law; 2) у каждого — R² прогноза в долях от контроля на последних test_len
     датах истории; 3) порог = квантиль R² уровня 1 − accept_top; 4) итоговое назначение —
-    СЛУЧАЙНОЕ из прошедших порог (а не лучшее). Порог записывается в law.min_r2, и тот же закон
+    независимое назначение по исходному закону с принятием при R² не ниже порога. Порог записывается в law.min_r2, и тот же закон
     используется в анализе (randomization_test): плацебо-назначения проходят тот же фильтр,
     поэтому p-value честный. Выбор «лучшего из 500» без этого даёт завышенную долю ложных
     находок (обсуждение в google/meridian-geox, issue #28).
@@ -1533,21 +1584,24 @@ def choose_assignment(panel: GeoPanel, law: AssignmentLaw, test_len: int = 28, n
     Y = panel.values
     vol = np.nan_to_num(Y).sum(0)
     rows = np.ones(len(Y), bool)
-    cands, r2s = [], []
+    r2s = []
     for _ in range(n_candidates):
         t = law.draw(panel.geos, rng, vol)
         c = law.control_mask(panel.geos, t)
-        cands.append(t)
         r2s.append(_r2_out_of_sample(Y, t, c, rows, test_len))
     r2s = np.asarray(r2s)
-    thr = float(np.nanquantile(r2s, 1 - accept_top))
-    ok = np.where(r2s >= thr)[0]
-    pick = int(rng.choice(ok))
-    law_out = AssignmentLaw(**{**law.__dict__, "min_r2": thr})
-    treat = cands[pick]
+    finite = r2s[np.isfinite(r2s)]
+    if not len(finite):
+        raise ValueError("Нет назначений с конечным R²: проверьте длину истории, пропуски и размер групп.")
+    thr = float(np.quantile(finite, 1 - accept_top))
+    law_out = AssignmentLaw(**{**law.__dict__, "min_r2": thr, "balance_periods": test_len,
+                              "balance_signature": _balance_signature(panel, rows)})
+    # Независимая выборка после фиксации порога; этот же закон применяется в анализе.
+    treat = _draw_accepted(law_out, panel, rng, vol, rows, test_len)
+    r2 = _r2_out_of_sample(Y, treat, law.control_mask(panel.geos, treat), rows, test_len)
     return {"treat": treat, "treat_geos": panel.geos[treat].tolist(),
             "control_geos": panel.geos[law.control_mask(panel.geos, treat)].tolist(),
-            "r2": float(r2s[pick]), "r2_threshold": thr, "law": law_out,
+            "r2": float(r2), "r2_threshold": thr, "law": law_out,
             "treat_volume_share": float(vol[treat].sum() / vol[treat | law.control_mask(panel.geos, treat)].sum())}
 
 
@@ -1593,13 +1647,35 @@ def randomization_test(panel: GeoPanel, treat_geos: Sequence[str], law: Assignme
     control = law.control_mask(panel.geos, treat)
     pairs = np.array([(law.pairs or {}).get(g, -1) for g in panel.geos]) if law.rule == "pairs" else None
     vol = np.nan_to_num(Y[pre]).sum(0)
+    if not 0 < conf < 1 or n_perm < 1:
+        raise ValueError("Нужны 0 < conf < 1 и n_perm ≥ 1.")
+    if set(map(str, treat_geos)) & set(map(str, (*law.exclude, *law.control_only))):
+        raise ValueError("Фактический тест содержит гео, запрещённые законом назначения.")
+    if law.rule == "random":
+        eligible = ~panel.mask([g for g in (*law.exclude, *law.control_only) if g in panel.geos])
+        if treat.sum() != round(law.share * eligible.sum()):
+            raise ValueError("Размер фактической тестовой группы расходится с законом назначения.")
+    if pairs is not None:
+        pair_ids = np.unique(pairs[pairs >= 0])
+        if (treat & (pairs < 0)).any() or any(
+                ((pairs == k) & treat).sum() != 1 or ((pairs == k) & control).sum() != 1 for k in pair_ids):
+            raise ValueError("В каждой назначенной паре нужны ровно одно тестовое и одно контрольное гео.")
+    if law.max_treat_volume is not None and vol[treat].sum() > law.max_treat_volume * vol.sum():
+        raise ValueError("Фактическое назначение превышает ограничение объёма.")
+    val_len = law.balance_periods if law.balance_periods is not None else int(post.sum())
+    if law.min_r2 is not None:
+        if law.balance_signature is not None and _balance_signature(panel, pre) != law.balance_signature:
+            raise ValueError("Предпериод назначения изменился. Нужен исходный снимок для рандомизационного вывода.")
+        r2 = _r2_out_of_sample(Y, treat, control, pre, val_len)
+        if not np.isfinite(r2) or r2 < law.min_r2:
+            raise ValueError("Фактическое назначение не проходит зафиксированный порог R².")
     if method == "tm":
         # Trimmed Match нелинеен по данным: p-value рандомизацией при δ = 0, интервал — обращение
         # теста Юэна внутри trimmed_match (как в пакете trimmed_match).
         obs = estimate_effect(Y, treat, control, pre, post, "tm", pairs=pairs)
         s = [obs["lift"]]
         for _ in range(n_perm):
-            t = law.draw(panel.geos, rng, vol)
+            t = _draw_accepted(law, panel, rng, vol, pre, val_len)
             s.append(estimate_effect(Y, t, law.control_mask(panel.geos, t), pre, post, "tm", pairs=pairs)["lift"])
         s = np.abs(np.array(s))
         return {"lift": obs["lift"], "effect": obs["effect"], "counterfactual": obs["counterfactual"],
@@ -1610,7 +1686,7 @@ def randomization_test(panel: GeoPanel, treat_geos: Sequence[str], law: Assignme
     seen = 0
     while len(parts) < n_perm + 1 and seen < 20 * n_perm:
         seen += 1
-        t = _draw_accepted(law, panel, rng, vol, pre, int(post.sum())) if law.min_r2 is not None \
+        t = _draw_accepted(law, panel, rng, vol, pre, val_len) if law.min_r2 is not None \
             else law.draw(panel.geos, rng, vol)
         c = law.control_mask(panel.geos, t)
         try:
@@ -1624,7 +1700,11 @@ def randomization_test(panel: GeoPanel, treat_geos: Sequence[str], law: Assignme
         s = (a + b / (1 + delta)) / sc
         return float(np.mean(np.abs(s) >= np.abs(s[0]) - 1e-12))
 
+    if len(parts) != n_perm + 1:
+        raise ValueError("Недостаточно допустимых перестановок для рандомизационного вывода.")
     obs = estimate_effect(Y, treat, control, pre, post, method, pairs=pairs)
+    if not np.isfinite(obs["lift"]):
+        raise ValueError("Относительный эффект не определён при неположительном контрфакте.")
     if lift_grid is None:
         L = obs["lift"]
         span = max(0.05, 6 * abs(L), 6 * np.std((a + b) / P[:, 3]))
@@ -1655,6 +1735,8 @@ def time_placebo_test(panel: GeoPanel, treat_geos: Sequence[str], control_geos: 
     treat, control = panel.mask(treat_geos), panel.mask(control_geos)
     pa = np.array([(pairs or {}).get(g, -1) for g in panel.geos]) if pairs else None
     n_post = int(post.sum())
+    if not n_post:
+        raise ValueError("Для плацебо нужны даты теста.")
     first_post = int(np.where(post)[0][0])
     # длина предпериода для окон-плацебо: чтобы влезло ~min_windows окон с шагом step
     room = first_post - n_post - (min_windows - 1) * step
@@ -1672,7 +1754,8 @@ def time_placebo_test(panel: GeoPanel, treat_geos: Sequence[str], control_geos: 
     pre_same = np.zeros(len(Y), bool)
     pre_same[max(0, first_post - pre_len):first_post] = True
     obs = estimate_effect(Y, treat, control, pre_same & pre, post, method, pairs=pa)
-    if len(errs) < 5:
+    errs = errs[np.isfinite(errs)]
+    if len(errs) < 5 or not np.isfinite(obs["lift"]):
         return {"lift": obs["lift"], "warning": f"Мало прошлых окон ({len(errs)}): нужна более длинная история."}
     lo_q, hi_q = np.quantile(errs, [(1 - conf) / 2, 1 - (1 - conf) / 2])
     out = {"lift": obs["lift"], "effect": obs["effect"], "n_windows": len(errs), "pre_len": pre_len,
@@ -1703,7 +1786,8 @@ def leave_one_out(panel: GeoPanel, treat_geos: Sequence[str], control_geos: Sequ
                 continue
             r = estimate_effect(Y, t2, c2, pre, post, method)
             rows.append({"dropped": panel.geos[j], "group": grp, "lift": r["lift"], "change": r["lift"] - base})
-    return pd.DataFrame(rows).sort_values("change", key=np.abs, ascending=False).reset_index(drop=True)
+    return pd.DataFrame(rows, columns=["dropped", "group", "lift", "change"]).sort_values(
+        "change", key=np.abs, ascending=False).reset_index(drop=True)
 
 
 def spillover_check(panel: GeoPanel, treat_geos: Sequence[str], control_geos: Sequence[str],
@@ -1737,8 +1821,16 @@ def incremental_spend(spend: GeoPanel, treat_geos: Sequence[str], control_geos: 
     """
     Y = spend.values
     t, c = spend.mask(treat_geos), spend.mask(control_geos)
+    if experiment not in ("holdback", "heavy_up", "go_dark"):
+        raise ValueError("experiment: holdback | heavy_up | go_dark.")
+    if not post.any() or not t.any():
+        raise ValueError("Нет дат теста или тестовых гео для расчёта расходов.")
+    used = t if experiment == "holdback" else t | c
+    values = Y[np.ix_(post if experiment == "holdback" else pre | post, used)]
+    if not np.isfinite(values).all() or (values < 0).any():
+        raise ValueError("Пропуск или отрицательное значение расходов на датах расчёта.")
     if experiment == "holdback":
-        return float(np.nansum(Y[np.ix_(post, t)]))
+        return float(Y[np.ix_(post, t)].sum())
     r = estimate_effect(Y, t, c, pre, post, "did")
     return float(r["effect"])
 
@@ -1746,7 +1838,8 @@ def incremental_spend(spend: GeoPanel, treat_geos: Sequence[str], control_geos: 
 def analyze_geo_test(panel: GeoPanel, treat_geos: Sequence[str], law: AssignmentLaw, test_start, test_end,
                      pre_start=None, pre_end=None, method: str = "did", cooldown_end=None,
                      exclude_dates: Sequence = (), spend: GeoPanel | None = None, experiment: str = "heavy_up",
-                     conf: float = 0.9, n_perm: int = 500, seed: int = 0) -> dict:
+                     conf: float = 0.9, n_perm: int = 500, seed: int = 0,
+                     assignment_verified: bool = False, delivery_audit: Mapping | None = None) -> dict:
     """Полный разбор гео-теста: оценка, рандомизационный тест, плацебо во времени, качество данных,
     устойчивость, iROAS. Порядок и чтение результата — references/analysis.md.
 
@@ -1763,16 +1856,31 @@ def analyze_geo_test(panel: GeoPanel, treat_geos: Sequence[str], law: Assignment
     treat = p.mask(treat_geos)
     control = law.control_mask(p.geos, treat)
     ctrl_geos = p.geos[control].tolist()
+    coverage = analysis_coverage(panel, p.geos[treat | control], ts, te, exclude_dates)
+    if pe >= ts or not coverage["used_dates"]:
+        raise ValueError("Предпериод должен закончиться до запуска; нужны полные даты теста.")
     pairs = np.array([(law.pairs or {}).get(g, -1) for g in p.geos]) if law.rule == "pairs" else None
     out: dict = {"method": method, "n_treat": int(treat.sum()), "n_control": int(control.sum()),
                  "pre_days": int(pre.sum()), "test_days": int(post.sum())}
     est = estimate_effect(p.values, treat, control, pre, post, method, pairs=pairs)
     out["estimate"] = {k: v for k, v in est.items() if k not in ("series", "tm")}
     out["series"] = est.get("series")
-    rt = randomization_test(p, treat_geos, law, pre, post, method, n_perm=n_perm, conf=conf, seed=seed)
+    out["coverage"] = coverage
+    out["ad_delivery"] = delivery_audit if delivery_audit is not None else {"status": "unverified"}
+    if out["series"] is not None:
+        out["series"]["dates"] = coverage["used_dates"]
+    rt = {"error": "Фактический случайный механизм назначения не подтверждён."}
+    if assignment_verified:
+        try:
+            rt = randomization_test(p, treat_geos, law, pre, post, method, n_perm=n_perm, conf=conf, seed=seed)
+        except ValueError as ex:
+            rt = {"error": str(ex)}
     out["randomization"] = rt
-    tp = time_placebo_test(p, treat_geos, ctrl_geos, pre, post, method, conf=conf,
-                           pairs=law.pairs if law.rule == "pairs" else None)
+    try:
+        tp = time_placebo_test(p, treat_geos, ctrl_geos, pre, post, method, conf=conf,
+                               pairs=law.pairs if law.rule == "pairs" else None)
+    except ValueError as ex:
+        tp = {"error": str(ex)}
     out["time_placebo"] = {k: v for k, v in tp.items() if k != "placebo_lifts"}
     if cooldown_end is not None:
         post2 = p.date_mask(ts, cooldown_end)
@@ -1787,24 +1895,47 @@ def analyze_geo_test(panel: GeoPanel, treat_geos: Sequence[str], law: Assignment
         "gaps_in_test_control": [g for g in in_test if g["geo"] in set(ctrl_geos)],
         "spikes_in_test": [s for s in dq["spikes"] if np.datetime64(s["date"]) >= ts]}
     if method != "tm":
-        out["leave_one_out"] = leave_one_out(p, treat_geos, ctrl_geos, pre, post, method, top=5)
-        out["fake_launch"] = fake_launch_test(p, treat_geos, ctrl_geos, ts, int(post.sum()), method)
+        for name, check in (
+            ("leave_one_out", lambda: leave_one_out(p, treat_geos, ctrl_geos, pre, post, method, top=5)),
+            ("fake_launch", lambda: fake_launch_test(p, treat_geos, ctrl_geos, ts, int(post.sum()), method)),
+        ):
+            try:
+                out[name] = check()
+            except ValueError as ex:
+                out[name] = {"error": str(ex)}
     try:
         out["pretrend"] = pretrend_test(p, treat_geos, ctrl_geos, pre, test_len=int(post.sum()))
     except ValueError as ex:
         out["pretrend"] = {"error": str(ex)}
-    if spend is not None:
-        ds = incremental_spend(spend, treat_geos, ctrl_geos, spend.date_mask(pre_start, pe),
-                               spend.date_mask(ts, te), experiment)
-        out["incremental_spend"] = ds
-        if abs(ds) > 0:
-            cf = est["counterfactual"]
-            lo, hi = rt["ci_lift"]
-            out["iroas"] = est["effect"] / ds
-            # эффект при границах lift: cf · δ (контрфакт не зависит от δ)
-            out["iroas_ci"] = tuple(sorted((cf * lo / ds, cf * hi / ds)))
     warn = []
-    if rt["p_value"] < 1 - conf and tp.get("p_value", 0) >= 1 - conf:
+    if not coverage["complete"]:
+        warn.append("Неполный плановый период: оценка относится только к датам из coverage.used_dates.")
+    if spend is not None:
+        used = treat | control
+        kpi_pre, kpi_post = _prep_rows(p.values, pre, post, np.where(used)[0])
+        spend_aligned = GeoPanel(
+            p.dates, p.geos, spend.to_frame().reindex(index=pd.to_datetime(p.dates),
+                                                     columns=p.geos).to_numpy(),
+            spend.name, spend.meta)
+        try:
+            ds = incremental_spend(spend_aligned, treat_geos, ctrl_geos, kpi_pre, kpi_post, experiment)
+            out["incremental_spend"] = ds
+            if ds == 0 or np.sign(ds) != (-1 if experiment == "go_dark" else 1):
+                warn.append("Изменение расхода нулевое или его знак расходится с планом теста.")
+            elif panel.meta.get("additive") is not False:
+                out["incremental_kpi_per_spend"] = est["effect"] / ds
+                if panel.meta.get("outcome_type") == "revenue":
+                    out["iroas"] = out["incremental_kpi_per_spend"]
+                    if rt.get("ci_lift") and not rt.get("warning") and np.isfinite(rt["ci_lift"]).all():
+                        lo, hi = rt["ci_lift"]
+                        cf = est["counterfactual"]
+                        out["iroas_ci"] = tuple(sorted((cf * lo / ds, cf * hi / ds)))
+        except ValueError as ex:
+            out["spend_error"] = str(ex)
+            warn.append("Денежная оценка недоступна: " + str(ex))
+    if "error" in rt:
+        warn.append("Рандомизационный вывод недоступен: " + rt["error"])
+    if rt.get("p_value", 1) < 1 - conf and tp.get("p_value", 0) >= 1 - conf:
         warn.append("Рандомизационный тест значим, плацебо во времени — нет: эффект сравним с обычными "
                     "расхождениями этих гео. Смотрите на оба и на график кумулятивного эффекта.")
     if out["data_quality_test"]["gaps_in_test_treat"] or out["data_quality_test"]["gaps_in_test_control"]:
@@ -1812,6 +1943,8 @@ def analyze_geo_test(panel: GeoPanel, treat_geos: Sequence[str], law: Assignment
                     "и покажите результат с ними и без.")
     if est.get("r2_pre", 1) < 0.5:
         warn.append(f"Слабая подгонка на предпериоде (R² = {est.get('r2_pre', float('nan')):.2f}): контрфакт ненадёжен.")
+    if out["ad_delivery"]["status"] != "ok":
+        warn.append("Сопоставимость рекламной доставки и выполнение плана не подтверждены.")
     out["warnings"] = warn
     return out
 
