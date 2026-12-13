@@ -42,7 +42,7 @@ except Exception:  # noqa: BLE001
     HAS_GEOX = False
 
 __all__ = ["HAS_GEOX", "to_geox_frame", "sparse_geos", "geox_quality", "geox_design", "design_options", "save_design",
-           "load_design", "geox_analyze", "geox_ratio_analyze", "validity_checks", "data_tail_check", "spend_plan_check",
+           "load_design", "geox_analyze", "geox_ratio_analyze", "validity_checks", "data_tail_check", "spend_plan_check", "seasonal_aa_check", "click_leakage_check",
            "meridian_calibration", "law_from_geox_design", "decision_rule"]
 
 _EXP = {"holdback": "HOLDBACK", "go_dark": "GO_DARK", "heavy_up": "HEAVY_UP"}
@@ -440,7 +440,10 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
     post = p.date_mask(ts, te)
 
     # 1. фейковый запуск
-    fake_shifts = fake_shifts or (test_len, 2 * test_len)
+    if fake_shifts is None:
+        fake_shifts = [test_len, 2 * test_len]
+        if (ts - pd.Timestamp(str(p.dates[0]))).days >= 364 + 3 * test_len + 1:
+            fake_shifts.append(364)        # то же окно год назад: сезонность, пики (52 недели — те же дни недели)
     fakes = []
     hist = p.subset(end=str((ts - pd.Timedelta(days=1)).date()))
     for sh in fake_shifts:
@@ -450,14 +453,15 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
             continue
         try:
             r = geox_analyze(hist, design, fs, fe, pretest_end=fs - pd.Timedelta(days=1))
-            fakes.append({"start": str(fs.date()), "lift": r["percent_lift"], "ci": r["percent_lift_ci"],
-                          "p_value": r["p_value"]})
+            fakes.append({"start": str(fs.date()), "shift": int(sh), "lift": r["percent_lift"],
+                          "ci": r["percent_lift_ci"], "p_value": r["p_value"]})
         except Exception as ex:  # noqa: BLE001
             fakes.append({"start": str(fs.date()), "error": str(ex)[:200]})
     out["fake_launch"] = fakes
     for f in fakes:
         if "p_value" in f:
-            rows.append(_row(f"Фейковый запуск {f['start']}", f"lift {f['lift']:+.2%}, p = {f['p_value']:.3f}",
+            label = " (год назад, сезон)" if f.get("shift") == 364 else ""
+            rows.append(_row(f"Фейковый запуск {f['start']}{label}", f"lift {f['lift']:+.2%}, p = {f['p_value']:.3f}",
                              None, "эффекта быть не должно", p=f["p_value"], material=abs(f["lift"]) >= mat))
 
     # 2. плацебо по регионам
@@ -549,6 +553,15 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
         rows.append(_row("Leave-one-out (DiD, крупнейшие гео)", f"lift от {loo.lift.min():+.2%} до {loo.lift.max():+.2%}",
                          bool((np.sign(loo.lift) == np.sign(main["percent_lift"])).all()), "эффект не на одном регионе"))
 
+    pg = gt.per_geo_effects(p, treat_geos, control_geos, pre, post, "did")
+    out["per_geo"] = pg
+    if len(pg) >= 3:
+        q10, q90 = np.quantile(pg.lift, [0.1, 0.9])
+        opp = float(pg.volume_share_in_test[np.sign(pg.lift) != np.sign(main["percent_lift"])].sum())
+        rows.append(_row("Разброс эффекта по тестовым гео (DiD по одному гео)",
+                         f"10–90%: {q10:+.1%}…{q90:+.1%}; объём гео с обратным знаком {opp:.0%}", None,
+                         "большой разброс — переносить на другие регионы осторожно; одно гео-выброс — проверить событие"))
+
     # 9. перетекания и недолёты
     if len(near_control):
         sc = gt.spillover_check(p, treat_geos, control_geos, near_control, pre, post, "did")
@@ -621,6 +634,40 @@ def data_tail_check(panel: gt.GeoPanel, treat_geos: Sequence[str], control_geos:
                    "последние дни недогружены: дождитесь перевыгрузки или сократите test_end (сезонный спад тоже "
                    "даёт провал — сверьте с прошлым годом)")
     return res
+
+
+def seasonal_aa_check(panel: gt.GeoPanel, design, test_start, test_end, weeks_back: int = 52,
+                      alpha: float = 0.1, min_effect: float = 0.01) -> dict:
+    """Дизайн на прошлогоднем окне теста (A/A): если тест попадает в пик (распродажи, Новый год),
+    отношения регионов в пике могут ломаться. GeoX советует: A/A-p < α или R² < 0,8 на прошлогоднем
+    пике — в пик не тестировать (heavy-up или go-dim вместо go-dark, либо другое окно).
+    Сдвиг 52 недели сохраняет дни недели."""
+    sh = pd.Timedelta(weeks=weeks_back)
+    fs, fe = pd.Timestamp(test_start) - sh, pd.Timestamp(test_end) - sh
+    if (fs - pd.Timestamp(str(panel.dates[0]))).days < 3 * ((fe - fs).days + 1):
+        return {"ok": None, "note": "истории меньше года плюс предпериод — проверку на прошлогоднем окне сделать нельзя"}
+    hist = panel.subset(end=str(fe.date()))
+    r = geox_analyze(hist, design, fs, fe, pretest_end=fs - pd.Timedelta(days=1))
+    ok = bool(r["p_value"] >= alpha or abs(r["percent_lift"]) < min_effect)   # значимо И заметно → флаг
+    return {"ok": ok, "window": (str(fs.date()), str(fe.date())), "lift": r["percent_lift"], "ci": r["percent_lift_ci"],
+            "p_value": r["p_value"],
+            "note": ("на прошлогоднем окне эффекта нет — сезон дизайн не ломает" if ok else
+                     "на прошлогоднем окне «эффект» без рекламы: в этот сезон дизайн ненадёжен")}
+
+
+def click_leakage_check(clicks: gt.GeoPanel, treat_geos: Sequence[str], max_share: float = 0.05) -> dict:
+    """Утечка показов по гео в первые дни теста: clicks — клики (или показы) ТЕСТОВОЙ кампании по
+    регионам из отчёта кабинета. Директ таргетирует по широким сигналам (командировки, интерес к
+    другому городу), поэтому часть кликов приходит из нетестовых регионов. > max_share — сузить
+    таргетинг, добавить регионы-исключения, проверить настройки, учесть в интерпретации."""
+    tot = float(np.nansum(clicks.values))
+    inside = float(np.nansum(clicks.values[:, clicks.mask([g for g in treat_geos if g in set(clicks.geos)])]))
+    share = 1 - inside / tot if tot > 0 else float("nan")
+    by_geo = pd.Series(np.nansum(clicks.values, 0), index=clicks.geos)
+    outside = by_geo[~by_geo.index.isin(list(treat_geos))].sort_values(ascending=False)
+    return {"outside_share": share, "ok": bool(share <= max_share), "top_outside": outside.head(5).to_dict(),
+            "note": (f"вне тестовых регионов {share:.1%} кликов" + ("" if share <= max_share else
+                     ": утечка — исправить таргетинг до того, как копить данные"))}
 
 
 def spend_plan_check(spend: gt.GeoPanel, treat_geos: Sequence[str], control_geos: Sequence[str], test_start,
