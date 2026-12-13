@@ -563,6 +563,88 @@ def test_geox_frame_and_constraints():
            f"исключена дата {removed}, тест {len(r['treat_geos'])} гео ({share:.0%} объёма), MDE {r['metrics'].mde.iloc[0]:.2%}")
 
 
+def test_holm_and_verdict_rules():
+    import geox_tools as gx
+    adj = gx._holm([0.01, 0.04, 0.03])
+    rows = [gx._row("a", "", None, "", p=0.01, material=True), gx._row("b", "", None, "", p=0.04, material=True),
+            gx._row("c", "", None, "", p=0.03, material=False)]
+    gx._holm_status(rows, 0.1)
+    ok = np.allclose(adj, [0.03, 0.06, 0.06]) and [r["status"] for r in rows] == ["flag", "flag", "watch"]
+    v = gx._verdict(rows, {"percent_lift_ci": (0.01, 0.05)}, {})
+    ok = ok and v["result"] == "не доверять без разбора"
+    report("Поправка Холма для проверок с p-value и вердикт", ok, f"Холм {np.round(adj, 3).tolist()}, вердикт «{v['result']}»")
+
+
+def test_decision_rule():
+    import geox_tools as gx
+    m = {"percent_lift_ci": (0.03, 0.09), "iroas_ci": (1.5, 4.0)}
+    cases = [gx.decision_rule(m, breakeven_lift=0.02)["outcome"],
+             gx.decision_rule(m, target_iroas=2.0)["outcome"],
+             gx.decision_rule({"percent_lift_ci": (-0.02, 0.05)})["outcome"],
+             gx.decision_rule({"percent_lift_ci": (-0.08, -0.03)}, experiment="go_dark")["outcome"],
+             gx.decision_rule(m, {"verdict": "не доверять без разбора"})["outcome"],
+             gx.decision_rule(m, {"verdict": "осторожно", "placebo_geo": {"ci_lift": (-0.01, 0.1)}})["outcome"]]
+    ok = (cases[0].startswith("эффект есть и окупается") and cases[1].startswith("эффект есть, окупаемость")
+          and cases[2].startswith("нет ответа") and cases[3].startswith("эффект есть и окупается")
+          and cases[4].startswith("проверки не пройдены") and cases[5].startswith("нет ответа"))
+    report("Правило решения: окупаемость, iROAS, go-dark, флаги проверок", ok, "; ".join(cases))
+
+
+def test_data_tail_and_spend_plan():
+    import geox_tools as gx
+    p = simulate_panel(G=20, T=120, seed=7)
+    t, c = p.geos[:10], p.geos[10:]
+    good = gx.data_tail_check(p, t, c, p.dates[-1])
+    q = gt.GeoPanel(p.dates, p.geos, p.values.copy(), "revenue")
+    q.values[-2:, 10:] *= 0.5                              # контроль за 2 последних дня догружен наполовину
+    bad = gx.data_tail_check(q, t, c, q.dates[-1])
+    q.values[-1, 3] = np.nan                               # день с пропуском пропускается, а не даёт 0
+    skip = gx.data_tail_check(q, t, c, q.dates[-1])
+    spend = gt.GeoPanel(p.dates, p.geos, np.zeros((120, 20)), "spend")
+    spend.values[90:, :10] = 100.0
+    fine = gx.spend_plan_check(spend, t, c, p.dates[90], p.dates[-1])
+    spend.values[90:, 10:15] = 30.0                        # реклама «протекла» в 5 контрольных гео: 150 из 1000
+    leak = gx.spend_plan_check(spend, t, c, p.dates[90], p.dates[-1])
+    ok = good["ok"] and not bad["ok"] and bad["ratio_control"] < 0.85 and skip["ratio_treat"] > 0.85
+    ok = ok and fine["ok"] and not leak["ok"] and abs(leak["leak"] - 0.15) < 1e-9
+    report("Хвост данных и утечка расходов в контроль", ok,
+           f"хвост: норма {good['ratio_control']:.0%}, недогруз {bad['ratio_control']:.0%}; утечка {leak['leak']:.0%}")
+
+
+def test_geox_sparse_and_broken_data():
+    """Новый регион (полгода без данных), пропуски у исключённого гео, нет гео в данных, незрелая метрика."""
+    gx = _geox()
+    if gx is None:
+        RESULTS.append(("GeoX: новые регионы и сломанные данные", True, "пропущено: meridian-geox не установлен"))
+        return
+    p = simulate_panel(G=24, T=200, seed=8)
+    p.values[:100, 7] = np.nan                            # регион открылся на 100-й день
+    p.values[[30, 60, 90], 9] = np.nan                    # у исключённого гео дыры в выгрузке
+    hist = p.subset(end=str(p.dates[171]))
+    r = gx.geox_design(hist, 28, exclude=["g09"], output_count=3)
+    ok = "g07" in r["sparse_excluded"] and "g07" not in r["treat_geos"] + r["control_geos"]
+    ok = ok and len(r["dates_removed_for_missing"]) == 0 and "g09" in r["excluded_geos"]
+    errs = []
+    for bad in ("geo", "immature", "short"):
+        q = gt.GeoPanel(p.dates, p.geos, p.values.copy(), "repeat_share_30d")
+        if bad == "geo":
+            q = q.drop_geos([r["treat_geos"][0]])
+        elif bad == "immature":
+            q.values[-12:, :] = np.nan                    # когорты последних 12 дней ещё не созрели
+        else:
+            q = q.subset(end=str(p.dates[190]))
+        try:
+            gx.geox_analyze(q, r["best"], p.dates[172], p.dates[199])
+            errs.append(f"{bad}: нет ошибки")
+        except ValueError as ex:
+            errs.append(f"{bad}: {str(ex)[:40]}")
+    ok = ok and all("нет ошибки" not in e for e in errs)
+    a = gx.geox_analyze(gt.GeoPanel(p.dates, p.geos, np.nan_to_num(p.values), "orders"), r["best"], p.dates[172], p.dates[199])
+    ok = ok and a["kpi"] == "conversions" and "iroas" not in a
+    report("GeoX: новые регионы и сломанные данные — понятные решения и ошибки", ok,
+           f"исключён разреженный {r['sparse_excluded']}; убрано дат {len(r['dates_removed_for_missing'])}; " + "; ".join(errs))
+
+
 def test_geox_analysis_and_checks():
     """GeoX находит заложенный lift +6%; проверки валидности зелёные; плацебо-метрика с «эффектом» — флаг."""
     gx = _geox()
@@ -595,10 +677,33 @@ def test_geox_analysis_and_checks():
     ok = ok and rt["ci_lift"][0] <= 0.06 <= rt["ci_lift"][1]
     ok = ok and summ.loc["Плацебо-метрика «другая категория»", "status"] == "flag"
     ok = ok and len(fakes) >= 2 and all(abs(f["lift"]) < 0.03 for f in fakes)
+    ok = ok and summ.index[0] == "ВЕРДИКТ" and summ.loc["ВЕРДИКТ", "result"] == "не доверять без разбора"
     report("GeoX: lift найден, фейковые запуски малы, плацебо-метрика с эффектом помечена", ok,
            f"lift {m['percent_lift']:+.2%} ({m['percent_lift_ci'][0]:+.2%}…{m['percent_lift_ci'][1]:+.2%}), "
            f"A/A {aa['percent_lift']:+.2%}, плацебо по регионам {rt['ci_lift'][0]:+.2%}…{rt['ci_lift'][1]:+.2%}; "
            f"фейки {[round(f['lift'], 4) for f in fakes]}; флаги: {summ.index[summ.status == 'flag'].tolist()}")
+
+
+def test_geox_spike_false_lift():
+    """Эффекта нет, но в тестовом регионе один день с «китом» ×15: GeoX видит +9%, проверки должны это поймать."""
+    gx = _geox()
+    if gx is None:
+        RESULTS.append(("GeoX: всплеск без эффекта ловится", True, "пропущено: meridian-geox не установлен"))
+        return
+    p = simulate_panel(G=30, T=200, seed=4)
+    r = gx.geox_design(p.subset(end=str(p.dates[171])), 28, output_count=3)
+    t = p.mask(r["treat_geos"])
+    q = gt.GeoPanel(p.dates, p.geos, p.values.copy(), "revenue")
+    q.values[185, np.where(t)[0][0]] *= 15
+    v = gx.validity_checks(q, r["best"], p.dates[172], p.dates[199], n_perm=49, alt_methods=("did",))
+    summ = v["summary"].set_index("check")
+    spike = summ.index[summ.index.str.startswith("Всплески")]
+    d = gx.decision_rule(v["main"], v)
+    ok = len(spike) == 1 and summ.loc[spike[0], "status"] == "flag" and v["verdict"] == "не доверять без разбора"
+    ok = ok and d["outcome"].startswith("проверки не пройдены")
+    report("GeoX: ложный lift от одного всплеска ловится проверками", ok,
+           f"GeoX {v['main']['percent_lift']:+.2%}; {summ.loc[spike[0], 'result'] if len(spike) else 'нет строки'}; "
+           f"решение: {d['outcome']}")
 
 
 def test_geox_design_options_mixed():
