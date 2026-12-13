@@ -286,7 +286,7 @@ def test_analysis_flags_gap_in_test():
     r = gt.analyze_geo_test(p, p.geos[treat], law, p.dates[122], p.dates[149], n_perm=199)
     flagged = bool(r["data_quality_test"]["gaps_in_test_treat"]) and any("Недолёты" in w for w in r["warnings"])
     r2 = gt.analyze_geo_test(p, p.geos[treat], law, p.dates[122], p.dates[149], n_perm=199,
-                             exclude_dates=p.dates[130:133])
+                             exclude_dates=p.dates[130:133], assignment_verified=True)
     lo, hi = r2["randomization"]["ci_lift"]
     report("Анализ: недолёт в тесте найден, после исключения дат lift ≈ истине", flagged and lo <= 0.08 <= hi,
            f"lift до {r['estimate']['lift']:.1%}, после {r2['estimate']['lift']:.1%} (ДИ {lo:.1%}…{hi:.1%}, истина 8%)")
@@ -787,6 +787,47 @@ def test_geox_design_options_mixed():
     ok = len(tab) == 4 and tab.mde.notna().all() and (tab.mde > 0).all() and tab.budget.notna().all()
     report("GeoX и альтернативы в одной таблице вариантов", ok,
            "; ".join(f"{a}: MDE {b:.2%}" for a, b in zip(tab.label, tab.mde)))
+
+
+def test_ingestion_preserves_missing_and_calendar_edges():
+    data = pd.DataFrame({"date": ["2026-01-03", "2026-01-03", "2026-01-04", "2026-01-04"],
+                         "geo": ["t", "c", "t", "c"], "value": [np.nan, 0, 10, 10]})
+    panel = gt.GeoPanel.from_long(data, "date", "geo", "value")
+    assert np.isnan(panel.values[0, panel.geo_index(["t"])[0]])
+    assert panel.values[0, panel.geo_index(["c"])[0]] == 0
+    cov = gt.analysis_coverage(panel, ["t", "c"], "2026-01-03", "2026-01-05")
+    assert cov["used_dates"] == ["2026-01-04"]
+    assert cov["missing_dates"] == ["2026-01-03", "2026-01-05"]
+    report("Импорт сохраняет пропуск; видны отсутствующие даты в конце", True, str(cov["missing_dates"]))
+
+
+def test_spend_uses_kpi_dates_and_flags_missing_spend():
+    dates = pd.date_range("2026-01-01", periods=12).to_numpy()
+    y = np.full((12, 2), 10.0)
+    y[9:, 0] = [np.nan, 20, 20]
+    panel = gt.GeoPanel(dates, ["t", "c"], y, meta={"outcome_type": "revenue"})
+    values = np.column_stack([np.zeros(12), [10] * 9 + [90, 10, 10]])
+    spend = gt.GeoPanel(dates, ["c", "t"], values)
+    args = (panel, ["t"], gt.assign_random(), dates[9], dates[-1])
+    result = gt.analyze_geo_test(*args, spend=spend, experiment="holdback", n_perm=9)
+    assert result["incremental_spend"] == 20 and result["iroas"] == 1
+    assert not result["coverage"]["complete"]
+    spend.values[-1, 1] = np.nan
+    result = gt.analyze_geo_test(*args, spend=spend, experiment="holdback", n_perm=9)
+    assert "spend_error" in result and "iroas" not in result
+    report("Расход и эффект используют одни даты", True, str(result["spend_error"]))
+
+
+def test_rerandomization_rejects_revised_history():
+    p = simulate_panel(G=10, T=110)
+    history = p.subset(end=p.dates[89])
+    draw = gt.choose_assignment(history, gt.assign_random(), test_len=20, n_candidates=40)
+    p.values[0, 0] += 10
+    result = gt.analyze_geo_test(p, draw["treat_geos"], draw["law"], p.dates[90], p.dates[-1],
+                                 assignment_verified=True, n_perm=9)
+    assert "Предпериод назначения изменился" in result["randomization"]["error"]
+    assert np.isfinite(result["estimate"]["effect"])
+    report("Ревизия истории блокирует рандомизационный вывод и оставляет оценку", True, result["randomization"]["error"])
 
 
 if __name__ == "__main__":

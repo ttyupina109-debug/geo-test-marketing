@@ -10,5 +10,6 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install -r requirements.txt
+      - run: python tests/test_ad_delivery.py
       - run: python tests/test_geo_tools.py
       - run: python tests/demo_pipeline.py

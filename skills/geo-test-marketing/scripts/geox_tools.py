@@ -252,8 +252,10 @@ def geox_analyze(panel: gt.GeoPanel, design, test_start, test_end, pretest_end=N
     в исключённые дни эффект такой же)."""
     _need()
     _check_additive(panel, allow_nonadditive)
-    treat_g, ctrl_g = _design_geos(design)
-    missing_geos = sorted(set(treat_g + ctrl_g) - set(map(str, panel.geos)))
+    cell = cell or next(iter(design.designs))
+    all_treatment = {g for arm in design.designs.values() for g in arm.treatment_geos}
+    geos = sorted(all_treatment | set(design.control_geos))
+    missing_geos = sorted(set(geos) - set(map(str, panel.geos)))
     if missing_geos:
         raise ValueError(f"В данных нет гео дизайна: {missing_geos}. Проверьте выгрузку (переименование, "
                          "нет данных по региону); без них анализ по этому дизайну невозможен.")
@@ -261,7 +263,25 @@ def geox_analyze(panel: gt.GeoPanel, design, test_start, test_end, pretest_end=N
     if pd.Timestamp(str(panel.dates[-1])) < te_:
         raise ValueError(f"Данные заканчиваются {panel.dates[-1]}, а тест — {te_.date()}: дождитесь выгрузки "
                          "или укажите test_end по последнему полному дню.")
-    df, removed = to_geox_frame(panel, spend, geos=treat_g + ctrl_g)
+    panel = panel.subset(geos=geos, end=test_end)
+    if spend is not None:
+        spend = gt.GeoPanel(panel.dates, panel.geos,
+                            spend.to_frame().reindex(index=pd.to_datetime(panel.dates),
+                                                     columns=panel.geos).to_numpy(), spend.name, spend.meta)
+    design_exclusions = list(design.excluded_dates)
+    df, removed = to_geox_frame(panel, spend, geos=geos)
+    coverage = gt.analysis_coverage(panel, geos, test_start, test_end,
+                                    list(exclude_dates) + design_exclusions)
+    coverage["missing_spend_dates"] = (
+        gt.analysis_coverage(spend, geos, test_start, test_end,
+                             list(exclude_dates) + design_exclusions)["missing_dates"]
+        if spend is not None else [])
+    if coverage["missing_spend_dates"]:
+        coverage["complete"] = False
+        missing_spend = set(coverage["missing_spend_dates"])
+        coverage["used_dates"] = [d for d in coverage["used_dates"] if d not in missing_spend]
+    if not coverage["used_dates"]:
+        raise ValueError("Нет полных дат теста по метрике и расходам.")
     in_test = panel.date_mask(ts_, te_)
     n_test = int(in_test.sum())
     lost = set(removed) | {str(pd.Timestamp(d).date()) for d in exclude_dates}
@@ -282,7 +302,12 @@ def geox_analyze(panel: gt.GeoPanel, design, test_start, test_end, pretest_end=N
                               analysis_end_date=pd.Timestamp(test_end), excluded_dates=excl, **kw)
     qc = geox.QualityCheckConfig(exclude_geos_no_response=False, exclude_outlier_dates=exclude_outlier_dates)
     res = geox.analyze(df, cfg, qc)
-    cell = cell or next(iter(res.results))
+    library_excluded = {str(pd.Timestamp(d).date()) for d in res.excluded_dates}
+    newly_excluded = sorted(library_excluded.intersection(coverage["used_dates"]))
+    if newly_excluded:
+        coverage["used_dates"] = [d for d in coverage["used_dates"] if d not in library_excluded]
+        coverage["excluded_dates"] = sorted(set(coverage["excluded_dates"]).union(newly_excluded))
+        coverage["complete"] = False
     m = res.results[cell]
     out = {"lift": m.lift.point_estimate, "lift_ci": (m.lift.lower_bound, m.lift.upper_bound),
            "percent_lift": m.percent_lift.point_estimate,
@@ -291,20 +316,20 @@ def geox_analyze(panel: gt.GeoPanel, design, test_start, test_end, pretest_end=N
            "cumulative": m.cumulative_lift, "counterfactual": m.counterfactual_conversions,
            "excluded_dates": sorted(str(pd.Timestamp(d).date()) for d in res.excluded_dates),
            "test_days": n_test, "test_days_analyzed": n_test - len(lost_test), "test_days_lost": lost_test,
-           "result": res}
+           "coverage": coverage, "cell": cell, "result": res}
     if lost_test and n_test > len(lost_test):
         out["lift_total_scaled"] = out["lift"] * n_test / (n_test - len(lost_test))
-    kpi = kpi or ("revenue" if any(w in str(panel.name).lower() for w in ("revenue", "выруч", "gmv", "sales"))
-                  else "conversions")
+    kpi = kpi or panel.meta.get("outcome_type") or (
+        "revenue" if any(w in str(panel.name).lower() for w in ("revenue", "выруч", "gmv", "sales")) else "conversions")
     out["kpi"] = kpi
-    if m.icpd is not None:
+    if m.icpd is not None and panel.meta.get("additive") is not False:
         out["icpd"] = m.icpd.point_estimate
         out["icpd_ci"] = (m.icpd.lower_bound, m.icpd.upper_bound)
         out["cost_per_incremental"] = m.icpd.point_estimate
-        if kpi == "revenue" and m.icpd.point_estimate:
+        if kpi == "revenue" and np.isfinite(m.icpd.point_estimate) and m.icpd.point_estimate:
             out["iroas"] = 1.0 / m.icpd.point_estimate
-            lo, hi = m.icpd.lower_bound, m.icpd.upper_bound
-            if lo is not None and hi is not None and lo > 0 and hi > 0:
+            lo, hi = out["icpd_ci"]
+            if lo is not None and hi is not None and np.isfinite([lo, hi]).all() and lo * hi > 0:
                 out["iroas_ci"] = (1.0 / hi, 1.0 / lo)
     return out
 
@@ -327,9 +352,8 @@ def geox_ratio_analyze(numerator: gt.GeoPanel, denominator: gt.GeoPanel, design,
 
 def law_from_geox_design(design, panel: gt.GeoPanel) -> gt.AssignmentLaw:
     """Закон назначения скила, близкий к дизайну GeoX: та же доля тестовых гео среди доступных, те же
-    «всегда в контроле» и исключённые. Отбор GeoX по качеству подгонки не воспроизводится, поэтому
-    рандомизационная проверка с этим законом — консервативная (подогнанный дизайн обычно даёт
-    меньшие ошибки, чем случайный)."""
+    «всегда в контроле» и исключённые. Этот закон не воспроизводит отбор GeoX и применяется
+    только для описательного плацебо. Формальный вывод требует фактического закона назначения."""
     cell = next(iter(design.designs))
     treat = set(design.designs[cell].treatment_geos)
     cons = design.constraints
@@ -398,14 +422,13 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
                     placebo_panels: Mapping[str, gt.GeoPanel] | None = None, near_control: Sequence[str] = (),
                     fake_shifts: Sequence[int] | None = None, pre_lengths: Sequence[int] | None = None,
                     alt_methods: Sequence[str] = ("did", "sdid"), n_perm: int = 300, alpha: float = 0.1,
-                    seed: int = 0) -> dict:
+                    seed: int = 0, delivery_audit: Mapping | None = None) -> dict:
     """Проверки валидности результата GeoX. Каждая отвечает на вопрос «можно ли верить эффекту».
 
     1. Фейковый запуск (GeoX на данных ДО теста, окно той же длины, сдвинутое назад на fake_shifts дней):
        эффекта быть не должно. Значимый «эффект» → дизайн ловит шум, интервалы занижены.
-    2. Плацебо по регионам (рандомизационный тест скила, метод DiD, закон law_from_geox_design):
-       насколько наблюдаемый эффект необычен среди случайных назначений. Консервативная проверка
-       (см. issue #28 в google/meridian-geox про ложные находки плацебо GeoX).
+    2. Плацебо по регионам (DiD, приближённый закон law_from_geox_design):
+       описательное сравнение со случайными назначениями без воспроизведения отбора GeoX.
     3. Плацебо во времени (те же гео, прошлые окна, DiD): эффект против обычных расхождений этих гео.
     4. Плацебо-метрика (placebo_panels): метрика, на которую воздействие влиять не должно (другая
        категория, органический трафик, регион вне таргетинга). Значимый эффект → дело не в рекламе.
@@ -424,7 +447,7 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
     """
     ts, te = pd.Timestamp(test_start), pd.Timestamp(test_end)
     test_len = (te - ts).days + 1
-    cell = next(iter(design.designs))
+    cell = (main or {}).get("cell") or next(iter(design.designs))
     treat_geos = sorted(design.designs[cell].treatment_geos)
     control_geos = sorted(design.control_geos)
     main = main or geox_analyze(panel, design, ts, te, exclude_dates=exclude_dates, spend=spend, alpha=alpha)
@@ -433,9 +456,20 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
                  "интервал GeoX")]
     out: dict = {"main": main}
     mat = max(0.25 * abs(main["percent_lift"]), 0.005)   # «существенный» размер для флага
+    coverage = main.get("coverage")
+    if coverage is not None:
+        rows.append(_row("Покрытие планового тестового периода",
+                         f"{len(coverage['used_dates'])} из {coverage['expected_dates']}",
+                         coverage["complete"], "при пропусках показать даты, группы и статус догрузки"))
+    out["ad_delivery"] = delivery_audit if delivery_audit is not None else {"status": "unverified"}
+    delivery_status = out["ad_delivery"]["status"]
+    rows.append(_row("Сопоставимость рекламной доставки", delivery_status,
+                     True if delivery_status == "ok" else (False if delivery_status in ("flag", "incomplete") else None),
+                     "сверить микс, факт расходов, охват и настройки по группам"))
     p = panel
-    if len(exclude_dates):
-        p, _ = gt.clean_panel(panel, drop_dates=exclude_dates)
+    effective_exclusions = sorted(set(map(str, exclude_dates)) | set(main.get("excluded_dates", [])))
+    if effective_exclusions:
+        p, _ = gt.clean_panel(panel, drop_dates=effective_exclusions)
     pre = p.date_mask(None, ts - pd.Timedelta(days=1))
     post = p.date_mask(ts, te)
 
@@ -452,7 +486,7 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
         if (fs - pd.Timestamp(str(hist.dates[0]))).days < 2 * test_len:
             continue
         try:
-            r = geox_analyze(hist, design, fs, fe, pretest_end=fs - pd.Timedelta(days=1))
+            r = geox_analyze(hist, design, fs, fe, pretest_end=fs - pd.Timedelta(days=1), cell=cell)
             fakes.append({"start": str(fs.date()), "shift": int(sh), "lift": r["percent_lift"],
                           "ci": r["percent_lift_ci"], "p_value": r["p_value"]})
         except Exception as ex:  # noqa: BLE001
@@ -467,16 +501,24 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
     # 2. плацебо по регионам
     law = law_from_geox_design(design, p)
     try:
+        if cell != next(iter(design.designs)):
+            raise ValueError("Описательное плацебо рассчитано только для первой ячейки дизайна.")
         rt = gt.randomization_test(p, treat_geos, law, pre, post, "did", n_perm=n_perm, seed=seed)
         out["placebo_geo"] = rt
         rows.append(_row("Плацебо по регионам (DiD, случайные назначения)",
                          f"lift {rt['lift']:+.2%} ({rt['ci_lift'][0]:+.2%}…{rt['ci_lift'][1]:+.2%}), p = {rt['p_value']:.3f}",
-                         None, "консервативная проверка: согласуется ли с GeoX"))
+                         None, "описательное плацебо; фактический отбор GeoX не воспроизведён"))
     except ValueError as ex:
         out["placebo_geo"] = {"error": str(ex)}
 
     # 3. плацебо во времени
-    tp = gt.time_placebo_test(p, treat_geos, control_geos, pre, post, "did")
+    def diagnostic(check):
+        try:
+            return check()
+        except ValueError as ex:
+            return {"error": str(ex)}
+
+    tp = diagnostic(lambda: gt.time_placebo_test(p, treat_geos, control_geos, pre, post, "did"))
     out["placebo_time"] = {k: v for k, v in tp.items() if k != "placebo_lifts"}
     if "p_value" in tp:
         rows.append(_row("Плацебо во времени (DiD, прошлые окна)", f"p = {tp['p_value']:.3f}, окон {tp['n_windows']}",
@@ -486,7 +528,7 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
     out["placebo_metrics"] = {}
     for name, pp in (placebo_panels or {}).items():
         try:
-            r = geox_analyze(pp, design, ts, te, exclude_dates=exclude_dates)
+            r = geox_analyze(pp, design, ts, te, exclude_dates=exclude_dates, cell=cell)
             out["placebo_metrics"][name] = {"lift": r["percent_lift"], "ci": r["percent_lift_ci"], "p_value": r["p_value"]}
             rows.append(_row(f"Плацебо-метрика «{name}»", f"lift {r['percent_lift']:+.2%}, p = {r['p_value']:.3f}",
                              None, "воздействие не должно её менять", p=r["p_value"],
@@ -495,11 +537,12 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
             out["placebo_metrics"][name] = {"error": str(ex)[:200]}
 
     # 5. пре-тренды
-    pt = gt.pretrend_test(p, treat_geos, control_geos, pre, test_len=test_len)
+    pt = diagnostic(lambda: gt.pretrend_test(p, treat_geos, control_geos, pre, test_len=test_len))
     out["pretrend"] = pt
-    rows.append(_row("Пре-тренды теста и контроля", f"расхождение {pt['drift_per_test']:+.2%} за срок теста, p = {pt['p_value']:.3f}",
-                     None, "тренды до запуска не должны расходиться", p=pt["p_value"],
-                     material=abs(pt["drift_per_test"]) >= mat))
+    if "error" not in pt:
+        rows.append(_row("Пре-тренды теста и контроля",
+                         f"расхождение {pt['drift_per_test']:+.2%}, описательное p = {pt['p_value']:.3f}",
+                         None, "сравнить величину дрейфа с заранее заданным бизнес-порогом"))
 
     # 6. чувствительность к предпериоду и исключённым датам
     first = pd.Timestamp(str(p.dates[0]))
@@ -511,7 +554,7 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
             continue
         sub = panel.subset(start=str((ts - pd.Timedelta(days=L)).date()))
         try:
-            r = geox_analyze(sub, design, ts, te, exclude_dates=exclude_dates)
+            r = geox_analyze(sub, design, ts, te, exclude_dates=exclude_dates, cell=cell)
             sens.append({"pre_days": L, "lift": r["percent_lift"], "ci": r["percent_lift_ci"]})
         except Exception as ex:  # noqa: BLE001
             sens.append({"pre_days": L, "error": str(ex)[:200]})
@@ -522,11 +565,11 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
                          (max(ls) - min(ls)) < max(abs(main["percent_lift"]), 0.01), "оценка не должна прыгать"))
     if len(exclude_dates):
         try:
-            r = geox_analyze(panel, design, ts, te, spend=spend)
+            r = geox_analyze(panel, design, ts, te, spend=spend, cell=cell)
             out["with_excluded_dates"] = r["percent_lift"]
             rows.append(_row("С датами сбоя (без исключения)", f"lift {r['percent_lift']:+.2%}", None,
                              "показать рядом с основным"))
-        except ValueError as ex:
+        except Exception as ex:  # диагностический прогон может завершиться внутри GeoX
             out["with_excluded_dates"] = {"error": str(ex)[:200]}
 
     # 7. другие методы
@@ -547,9 +590,9 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
                          same_sign, "знак и порядок должны совпадать с GeoX"))
 
     # 8. leave-one-out
-    loo = gt.leave_one_out(p, treat_geos, control_geos, pre, post, "did", top=5)
+    loo = diagnostic(lambda: gt.leave_one_out(p, treat_geos, control_geos, pre, post, "did", top=5))
     out["leave_one_out"] = loo
-    if len(loo):
+    if isinstance(loo, pd.DataFrame) and len(loo):
         rows.append(_row("Leave-one-out (DiD, крупнейшие гео)", f"lift от {loo.lift.min():+.2%} до {loo.lift.max():+.2%}",
                          bool((np.sign(loo.lift) == np.sign(main["percent_lift"])).all()), "эффект не на одном регионе"))
 
@@ -564,10 +607,11 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
 
     # 9. перетекания и недолёты
     if len(near_control):
-        sc = gt.spillover_check(p, treat_geos, control_geos, near_control, pre, post, "did")
+        sc = diagnostic(lambda: gt.spillover_check(p, treat_geos, control_geos, near_control, pre, post, "did"))
         out["spillover"] = sc
-        rows.append(_row("Перетекания в соседние регионы", f"соседи vs далёкие {sc['near_control_vs_far']:+.2%}",
-                         abs(sc["near_control_vs_far"]) < 0.5 * max(abs(main["percent_lift"]), 0.01), sc["note"]))
+        if "error" not in sc:
+            rows.append(_row("Перетекания в соседние регионы", f"соседи vs далёкие {sc['near_control_vs_far']:+.2%}",
+                             None, sc["note"]))
     dq = gt.panel_quality_report(panel.subset(end=str(te.date())))
     excl = {str(pd.Timestamp(d).date()) for d in exclude_dates} | set(main.get("test_days_lost", []))
 
@@ -602,6 +646,9 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
         sp = spend_plan_check(spend, treat_geos, control_geos, ts, te)
         out["spend_plan"] = sp
         rows.append(_row("Выполнение плана расходов", sp["result"], sp["ok"], sp["note"]))
+    for name, result in list(out.items()):
+        if isinstance(result, dict) and "error" in result:
+            rows.append(_row(name, result["error"], None, "проверка недоступна"))
     _holm_status(rows, alpha)
     rows.insert(0, _verdict(rows, main, out))
     out["verdict"] = rows[0]["result"]
