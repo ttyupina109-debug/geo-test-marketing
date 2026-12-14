@@ -63,7 +63,7 @@ __all__ = [
     "synthetic_control_weights", "estimate_effect", "trimmed_match",
     "simulate_design", "choose_assignment", "mde_from_se",
     # 5. анализ
-    "analyze_geo_test", "randomization_test", "time_placebo_test", "leave_one_out",
+    "analyze_geo_test", "randomization_test", "time_placebo_test", "leave_one_out", "per_geo_effects", "conversion_lag_window", "reconvergence_check",
     "spillover_check", "incremental_spend", "pretrend_test", "fake_launch_test", "meridian_calibration_inputs",
 ]
 
@@ -1788,6 +1788,92 @@ def leave_one_out(panel: GeoPanel, treat_geos: Sequence[str], control_geos: Sequ
             rows.append({"dropped": panel.geos[j], "group": grp, "lift": r["lift"], "change": r["lift"] - base})
     return pd.DataFrame(rows, columns=["dropped", "group", "lift", "change"]).sort_values(
         "change", key=np.abs, ascending=False).reset_index(drop=True)
+
+
+def per_geo_effects(panel: GeoPanel, treat_geos: Sequence[str], control_geos: Sequence[str], pre: np.ndarray,
+                    post: np.ndarray, method: str = "did") -> pd.DataFrame:
+    """Эффект по каждому тестовому гео против общего контроля (как «unpooled» в CausalPy).
+
+    Средний lift группы может скрывать разнородность: половина гео +15%, половина 0%. Разброс
+    ограничивает перенос результата на другие регионы, а одно гео с огромным эффектом — повод
+    проверить локальное событие. Оценки по одному гео шумные: читайте разброс, а не каждое число."""
+    Y = panel.values
+    control = panel.mask(control_geos)
+    vol = np.nan_to_num(Y[pre]).sum(0)
+    rows = []
+    for g in treat_geos:
+        t = panel.mask([g])
+        r = estimate_effect(Y, t, control, pre, post, method)
+        rows.append({"geo": str(g), "lift": r["lift"], "volume_share_in_test": float(vol[t].sum())})
+    df = pd.DataFrame(rows)
+    if len(df):
+        df["volume_share_in_test"] /= max(df.volume_share_in_test.sum(), 1e-12)
+    return df.sort_values("lift").reset_index(drop=True)
+
+
+def conversion_lag_window(lag_days: Sequence[float], quantile: float = 0.9, min_test_days: int = 14,
+                          purchase_cycle_days: int | None = None) -> dict:
+    """Срок теста и окно после него по задержке «касание (показ, клик, звонок) → заказ».
+
+    lag_days — задержки в днях по истории (из CRM, аналитики, отчёта по времени до конверсии).
+    Окно после теста (cooldown, post-treatment window) = квантиль задержки (по умолчанию 90%):
+    заказы, вызванные рекламой последних дней теста, ещё успеют прийти. Срок теста — не меньше
+    двух недель (недельный цикл), не меньше окна и цикла покупки, округлён до целых недель.
+    Ориентиры из практики (Haus): поиск 2–3 недели всего, соцсети 3–5, видео и ТВ 5–8 с окном
+    2 недели; это бенчмарки вендора, а не правило."""
+    lag = np.asarray(lag_days, float)
+    lag = lag[np.isfinite(lag) & (lag >= 0)]
+    if len(lag) < 20:
+        raise ValueError("Нужно хотя бы 20 наблюдений задержки «касание → заказ».")
+    q = {p: float(np.quantile(lag, p)) for p in (0.5, 0.75, 0.9, 0.95)}
+    ptw = int(math.ceil(np.quantile(lag, quantile)))
+    base = max(min_test_days, ptw, purchase_cycle_days or 0)
+    test_days = int(7 * math.ceil(base / 7))
+    return {"lag_quantiles": q, "post_window_days": ptw, "test_days": test_days,
+            "share_within_test": float(np.mean(lag <= test_days)),
+            "note": (f"{quantile:.0%} заказов приходят за {ptw} дн.: тест {test_days} дн. + окно после теста "
+                     f"{ptw} дн. (анализ = тест + окно, cooldown_end). Медиана задержки {q[0.5]:.0f} дн.")}
+
+
+def reconvergence_check(panel: GeoPanel, treat_geos: Sequence[str], control_geos: Sequence[str], test_start,
+                        test_end, band: tuple[float, float] = (0.1, 0.9), smooth_days: int = 7) -> dict:
+    """Когда тест и контроль снова «сошлись» после теста (идея ROPE из GeoLift).
+
+    Ряд — дневной разрыв log(тест / контроль) минус его среднее на предпериоде. Зона «практически
+    равны» — квантили band этого разрыва на предпериоде (7-дневное среднее). Первый день после теста,
+    с которого скользящее среднее разрыва (только по дням после теста) 3 дня подряд в зоне, — момент схождения.
+    Сколько дней прошло от конца теста — окно после теста для СЛЕДУЮЩИХ тестов этого канала
+    (и признак переноса эффекта, adstock). Не сошлись до конца данных — эффект ещё держится или
+    в одной из групп случилось событие: проверьте гео по отдельности."""
+    Y = panel.values
+    t, c = panel.mask(treat_geos), panel.mask(control_geos)
+    rows = _complete_rows(Y[:, t | c])
+    ts, te = np.datetime64(test_start, "D"), np.datetime64(test_end, "D")
+    pre = (panel.dates < ts) & rows
+    after = (panel.dates > te) & rows
+    if pre.sum() < 4 * smooth_days or after.sum() < smooth_days:
+        raise ValueError("Мало дней до теста или после него для проверки схождения.")
+    gap = np.full(panel.T, np.nan)
+    gap[rows] = np.log(np.maximum(Y[rows][:, t].sum(1), 1e-12) / np.maximum(Y[rows][:, c].sum(1), 1e-12))
+    gap -= np.nanmean(gap[pre])
+    sm = pd.Series(gap).rolling(smooth_days, min_periods=max(2, smooth_days // 2)).mean().to_numpy()
+    lo, hi = np.nanquantile(sm[pre], band[0]), np.nanquantile(sm[pre], band[1])
+    idx = np.where(after)[0]
+    # после теста сглаживаем только послетестовые дни: иначе в окно попадают дни теста
+    sm_post = pd.Series(gap[idx]).rolling(smooth_days, min_periods=1).mean().to_numpy()
+    inside = (sm_post >= lo) & (sm_post <= hi)
+    need = 3
+    start = None
+    for k in range(len(idx) - need + 1):              # 3 дня подряд в зоне
+        if inside[k:k + need].all():
+            start = idx[k]
+            break
+    days = int((panel.dates[start] - te) / np.timedelta64(1, "D")) if start is not None else None
+    in_test = panel.date_mask(ts, te) & rows
+    return {"band": (float(np.expm1(lo)), float(np.expm1(hi))), "gap_in_test": float(np.expm1(np.nanmean(gap[in_test]))),
+            "gap_last_week": float(np.expm1(np.nanmean(gap[idx[-smooth_days:]]))), "days_to_reconverge": days,
+            "note": (f"группы сошлись через {days} дн. после теста: такое окно брать в следующих тестах" if days is not None
+                     else "до конца данных группы не сошлись: эффект держится или событие в одной из групп")}
 
 
 def spillover_check(panel: GeoPanel, treat_geos: Sequence[str], control_geos: Sequence[str],

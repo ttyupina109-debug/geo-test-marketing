@@ -563,6 +563,55 @@ def test_geox_frame_and_constraints():
            f"исключена дата {removed}, тест {len(r['treat_geos'])} гео ({share:.0%} объёма), MDE {r['metrics'].mde.iloc[0]:.2%}")
 
 
+def test_conversion_lag_window():
+    lag = np.random.default_rng(1).exponential(3.0, 5000)      # средняя задержка 3 дня
+    r = gt.conversion_lag_window(lag)
+    theory = -3.0 * math.log(0.1)                                # 90%-квантиль экспоненты = 6,9 дн.
+    ok = r["post_window_days"] == math.ceil(theory) and r["test_days"] == 14 and abs(r["lag_quantiles"][0.9] - theory) < 0.3
+    long = gt.conversion_lag_window(np.random.default_rng(2).exponential(12.0, 5000), purchase_cycle_days=21)
+    ok = ok and long["test_days"] % 7 == 0 and long["test_days"] >= long["post_window_days"]
+    report("Срок теста и окно после него по задержке конверсий", ok,
+           f"90% за {r['lag_quantiles'][0.9]:.1f} дн. (теория {theory:.1f}): тест {r['test_days']} + окно {r['post_window_days']}; "
+           f"длинный цикл: тест {long['test_days']} + окно {long['post_window_days']}")
+
+
+def test_reconvergence_and_per_geo():
+    p = simulate_panel(G=24, T=200, seed=9, geo_noise=0.05)
+    t = np.arange(24) < 8
+    days = np.arange(200)
+    eff = np.where((days >= 150) & (days < 178), 0.10, 0.0)
+    eff = np.where(days >= 178, 0.10 * np.exp(-(days - 177) / 4.0), eff)    # перенос эффекта, затухает ~4 дня
+    q = gt.GeoPanel(p.dates, p.geos, p.values.copy(), "revenue")
+    q.values[:, t] *= (1 + eff)[:, None]
+    r = gt.reconvergence_check(q, q.geos[t], q.geos[~t], q.dates[150], q.dates[177])
+    r0 = gt.reconvergence_check(p, p.geos[t], p.geos[~t], p.dates[150], p.dates[177])
+    q2 = gt.GeoPanel(p.dates, p.geos, p.values.copy(), "revenue")
+    post = (days >= 150) & (days < 178)
+    q2.values[np.ix_(post, np.where(t)[0][:4])] *= 1.12               # половина тестовых гео +12%, остальные 0
+    pg = gt.per_geo_effects(q2, q2.geos[t], q2.geos[~t], days < 150, post)
+    hi = pg.set_index("geo").loc[list(q2.geos[t][:4]), "lift"]
+    lo = pg.set_index("geo").loc[list(q2.geos[t][4:]), "lift"]
+    ok = r["days_to_reconverge"] is not None and 3 <= r["days_to_reconverge"] <= 18 and abs(r["gap_in_test"] - 0.10) < 0.03
+    ok = ok and (r0["days_to_reconverge"] or 0) <= 7 and hi.min() > lo.max()
+    report("Схождение групп после теста (ROPE) и эффект по гео", ok,
+           f"с переносом: сошлись через {r['days_to_reconverge']} дн., разрыв в тесте {r['gap_in_test']:+.1%}; "
+           f"без эффекта: {r0['days_to_reconverge']} дн.; по гео: {hi.min():+.1%}…{hi.max():+.1%} против {lo.min():+.1%}…{lo.max():+.1%}")
+
+
+def test_click_leakage():
+    import geox_tools as gx
+    p = simulate_panel(G=10, T=7, seed=1)
+    clicks = gt.GeoPanel(p.dates, p.geos, np.zeros((7, 10)), "clicks")
+    clicks.values[:, :3] = 100.0
+    clicks.values[:, 5] = 4.0                                        # 4 клика в день из контрольного гео
+    ok_ = gx.click_leakage_check(clicks, p.geos[:3])
+    clicks.values[:, 6] = 30.0
+    bad = gx.click_leakage_check(clicks, p.geos[:3])
+    ok = ok_["ok"] and not bad["ok"] and abs(bad["outside_share"] - 34 / 334) < 1e-9 and list(bad["top_outside"])[0] == "g06"
+    report("Утечка кликов тестовой кампании в другие регионы", ok,
+           f"{ok_['outside_share']:.1%} — норма, {bad['outside_share']:.1%} — флаг")
+
+
 def test_holm_and_verdict_rules():
     import geox_tools as gx
     adj = gx._holm([0.01, 0.04, 0.03])
@@ -704,6 +753,25 @@ def test_geox_spike_false_lift():
     report("GeoX: ложный lift от одного всплеска ловится проверками", ok,
            f"GeoX {v['main']['percent_lift']:+.2%}; {summ.loc[spike[0], 'result'] if len(spike) else 'нет строки'}; "
            f"решение: {d['outcome']}")
+
+
+def test_geox_seasonal_check():
+    """Год истории: A/A на прошлогоднем окне. Чистые данные — ok; если у тестовых гео в прошлогоднем
+    пике был свой всплеск (+15%), проверка должна сказать «в этот сезон дизайн ненадёжен»."""
+    gx = _geox()
+    if gx is None:
+        RESULTS.append(("GeoX: проверка на прошлогоднем пике", True, "пропущено: meridian-geox не установлен"))
+        return
+    p = simulate_panel(G=24, T=480, seed=10)
+    r = gx.geox_design(p.subset(end=str(p.dates[451])), 28, output_count=3)
+    clean = gx.seasonal_aa_check(p, r["best"], p.dates[452], p.dates[479])
+    q = gt.GeoPanel(p.dates, p.geos, p.values.copy(), "revenue")
+    q.values[np.ix_(np.arange(452 - 364, 480 - 364), np.where(p.mask(r["treat_geos"]))[0])] *= 1.15
+    peak = gx.seasonal_aa_check(q, r["best"], p.dates[452], p.dates[479])
+    ok = clean["ok"] is True and peak["ok"] is False and abs(peak["lift"] - 0.15) < 0.05
+    report("GeoX: проверка дизайна на прошлогоднем окне (сезон)", ok,
+           f"чистые: lift {clean['lift']:+.2%}, p = {clean['p_value']:.2f}; локальный пик: lift {peak['lift']:+.2%}, "
+           f"p = {peak['p_value']:.3f}")
 
 
 def test_geox_design_options_mixed():
