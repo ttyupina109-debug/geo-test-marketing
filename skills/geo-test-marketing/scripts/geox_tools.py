@@ -164,6 +164,8 @@ def geox_design(panel: gt.GeoPanel, test_days: int = 28, experiment: str = "hold
     cell = next(iter(best.designs))
     return {"design_set": ds, "metrics": m, "best": best,
             "treat_geos": sorted(best.designs[cell].treatment_geos), "control_geos": sorted(best.control_geos),
+            "treat_geos_by_cell": {c: sorted(arm.treatment_geos) for c, arm in best.designs.items()},
+            "design_data_end": str(panel.dates[-1]),
             "excluded_geos": sorted(best.excluded_geos),
             "excluded_dates": sorted(str(pd.Timestamp(d).date()) for d in best.excluded_dates),
             "dates_removed_for_missing": removed, "sparse_excluded": sparse,
@@ -245,14 +247,17 @@ def geox_analyze(panel: gt.GeoPanel, design, test_start, test_end, pretest_end=N
     кумулятивный эффект и сам объект AnalysisResult (нужен для калибровки Meridian).
 
     kpi: "revenue" (iROAS = 1 / iCPD) или "conversions" (заказы, клиенты: iROAS не считается, есть
-    cost_per_incremental = iCPD). По умолчанию — "revenue", если в имени панели есть revenue/выручка.
+    cost_per_incremental = iCPD). По умолчанию — meta['outcome_type'] панели, иначе "conversions".
+    Расход нужен только в окне теста: пропуски расхода в предпериоде не вырезают даты метрики (ошибка).
     Пропуски проверяются только по гео дизайна. Если из окна теста ушло > max_test_days_lost дней
     (сбой, метрика не созрела — когортные NaN), анализ останавливается с понятной ошибкой.
-    lift — эффект за проанализированные дни; lift_total_scaled — пересчёт на все дни теста (допущение:
-    в исключённые дни эффект такой же)."""
+    lift — эффект за проанализированные дни. lift_total_scaled (с интервалом) — сценарий «эффект в
+    исключённые дни был таким же»; для дней разгона автостратегии он завышен, решение — по lift."""
     _need()
     _check_additive(panel, allow_nonadditive)
     cell = cell or next(iter(design.designs))
+    if cell not in design.designs:
+        raise ValueError(f"Нет ячейки {cell!r}; в дизайне: {list(design.designs)}.")
     all_treatment = {g for arm in design.designs.values() for g in arm.treatment_geos}
     geos = sorted(all_treatment | set(design.control_geos))
     missing_geos = sorted(set(geos) - set(map(str, panel.geos)))
@@ -269,6 +274,15 @@ def geox_analyze(panel: gt.GeoPanel, design, test_start, test_end, pretest_end=N
                             spend.to_frame().reindex(index=pd.to_datetime(panel.dates),
                                                      columns=panel.geos).to_numpy(), spend.name, spend.meta)
     design_exclusions = list(design.excluded_dates)
+    if spend is not None:
+        gi = panel.mask(geos)
+        kpi_ok = ~np.isnan(panel.values[:, gi]).any(1)
+        spend_gap = kpi_ok & np.isnan(spend.values[:, gi]).any(1) & (panel.dates < np.datetime64(ts_.date(), "D"))
+        if spend_gap.any():
+            raise ValueError(f"Расход пропущен на {int(spend_gap.sum())} датах предпериода "
+                             f"({[str(d) for d in panel.dates[spend_gap][:3]]}…), где метрика есть. GeoX вырезал бы "
+                             "эти даты из истории метрики. Догрузите расход, заполните нулями, если рекламы "
+                             "действительно не было, или анализируйте без spend и считайте iROAS отдельно.")
     df, removed = to_geox_frame(panel, spend, geos=geos)
     coverage = gt.analysis_coverage(panel, geos, test_start, test_end,
                                     list(exclude_dates) + design_exclusions)
@@ -318,9 +332,16 @@ def geox_analyze(panel: gt.GeoPanel, design, test_start, test_end, pretest_end=N
            "test_days": n_test, "test_days_analyzed": n_test - len(lost_test), "test_days_lost": lost_test,
            "coverage": coverage, "cell": cell, "result": res}
     if lost_test and n_test > len(lost_test):
-        out["lift_total_scaled"] = out["lift"] * n_test / (n_test - len(lost_test))
-    kpi = kpi or panel.meta.get("outcome_type") or (
-        "revenue" if any(w in str(panel.name).lower() for w in ("revenue", "выруч", "gmv", "sales")) else "conversions")
+        k = n_test / (n_test - len(lost_test))
+        out["lift_total_scaled"] = out["lift"] * k
+        if out.get("lift_ci") is not None and None not in out["lift_ci"]:
+            out["lift_total_scaled_ci"] = (out["lift_ci"][0] * k, out["lift_ci"][1] * k)
+    kpi = kpi or panel.meta.get("outcome_type")
+    if kpi is None:
+        kpi = "conversions"
+        out.setdefault("warnings", []).append(
+            "Тип метрики не задан: iROAS не считается. Для денежной метрики передайте kpi='revenue' "
+            "(или meta['outcome_type']='revenue'); по имени панели тип не угадывается.")
     out["kpi"] = kpi
     if m.icpd is not None and panel.meta.get("additive") is not False:
         out["icpd"] = m.icpd.point_estimate
@@ -335,41 +356,55 @@ def geox_analyze(panel: gt.GeoPanel, design, test_start, test_end, pretest_end=N
 
 
 def geox_ratio_analyze(numerator: gt.GeoPanel, denominator: gt.GeoPanel, design, test_start, test_end,
-                       **kw) -> dict:
+                       exclude_dates: Sequence = (), **kw) -> dict:
     """Метрика-отношение (доля повторивших = повторившие / когорта, конверсия = заказы / сессии) через
-    GeoX: числитель и знаменатель — отдельными аддитивными анализами, lift доли = (1 + lift числ.) /
-    (1 + lift знам.) − 1. Интервал доли GeoX не даёт: смотрите интервалы числителя и знаменателя
-    и консервативный рандомизационный тест скила на доле (randomization_test на панели доли, DiD).
+    GeoX: числитель и знаменатель — отдельными аддитивными анализами НА ОДНИХ И ТЕХ ЖЕ датах (даты,
+    пропущенные хоть в одной панели, исключаются в обеих: незрелые когорты пусты в числителе, но не в
+    знаменателе). lift доли = (1 + lift числ.) / (1 + lift знам.) − 1 — точечная оценка; интервала
+    GeoX не даёт, ориентир — интервалы числителя и знаменателя. Не считайте DiD на панели долей: доли
+    по регионам не складываются.
     Ловушка состава: реклама привела больше новых клиентов (знаменатель вырос) — доля может упасть,
     хотя повторивших стало больше. Поэтому решение — по числителю, доля — как пояснение."""
-    n = geox_analyze(numerator, design, test_start, test_end, **kw)
-    d = geox_analyze(denominator, design, test_start, test_end, **kw)
+    geos = sorted({g for arm in design.designs.values() for g in arm.treatment_geos} | set(design.control_geos))
+    miss = set()
+    for pnl in (numerator, denominator):
+        sub = pnl.subset(geos=[g for g in geos if g in set(pnl.geos)])
+        miss |= {str(d) for d in sub.dates[np.isnan(sub.values).any(1)]}
+    excl = sorted(set(map(lambda d: str(pd.Timestamp(d).date()), exclude_dates)) | miss)
+    n = geox_analyze(numerator, design, test_start, test_end, exclude_dates=excl, **kw)
+    d = geox_analyze(denominator, design, test_start, test_end, exclude_dates=excl, **kw)
+    if n["coverage"]["used_dates"] != d["coverage"]["used_dates"]:
+        raise ValueError("Числитель и знаменатель проанализированы на разных датах: сверьте исключения GeoX.")
     share = (1 + n["percent_lift"]) / (1 + d["percent_lift"]) - 1
     note = ("доля упала, хотя числитель вырос: эффект состава (пришло больше «слабых» клиентов)"
             if share < 0 < n["percent_lift"] else "")
-    return {"numerator": n, "denominator": d, "share_lift": share, "note": note}
+    return {"numerator": n, "denominator": d, "share_lift": share, "note": note,
+            "dates_used": len(n["coverage"]["used_dates"])}
 
 
-def law_from_geox_design(design, panel: gt.GeoPanel) -> gt.AssignmentLaw:
+def law_from_geox_design(design, panel: gt.GeoPanel, cell: str | None = None) -> gt.AssignmentLaw:
     """Закон назначения скила, близкий к дизайну GeoX: та же доля тестовых гео среди доступных, те же
     «всегда в контроле» и исключённые. Этот закон не воспроизводит отбор GeoX и применяется
     только для описательного плацебо. Формальный вывод требует фактического закона назначения."""
-    cell = next(iter(design.designs))
+    cell = cell or next(iter(design.designs))
     treat = set(design.designs[cell].treatment_geos)
     cons = design.constraints
     ctrl_only = set(cons.included_control_geos) if cons is not None else set()
-    excluded = set(design.excluded_geos)
+    other_cells = {g for c, arm in design.designs.items() if c != cell for g in arm.treatment_geos}
+    excluded = set(design.excluded_geos) | other_cells   # чужие тестовые гео не контроль и не плацебо
     elig = [g for g in panel.geos if g not in ctrl_only and g not in excluded]
     return gt.AssignmentLaw(rule="random", share=len(treat & set(elig)) / max(1, len(elig)),
                             control_only=sorted(ctrl_only), exclude=sorted(excluded))
 
 
-def _row(name, value, ok, note, p=None, material=None):
+def _row(name, value, ok, note, p=None, material=None, ci=None, margin=None):
     """ok: True → ok, False → flag, None → info. Если задан p, статус решается позже поправкой Холма
     по всем проверкам с p-value (_holm_status): флаг — только при значимости после поправки и
     существенном размере (material)."""
     st = "ok" if ok else ("flag" if ok is False else "info")
-    return {"check": name, "result": value, "status": st, "note": note, "_p": p, "_material": material}
+    weak = bool(ci is not None and margin is not None and None not in ci and (ci[0] < -margin or ci[1] > margin))
+    return {"check": name, "result": value, "status": st, "note": note, "_p": p, "_material": material,
+            "_weak": weak}
 
 
 def _holm(p: Sequence[float]) -> np.ndarray:
@@ -396,25 +431,37 @@ def _holm_status(rows: list, alpha: float) -> None:
         elif r["_p"] < alpha:
             r["status"] = "watch"
             r["note"] += " (значимо только без поправки на число проверок или эффект мал)"
+        elif r.get("_weak"):
+            r["status"] = "watch"
+            r["note"] += " (незначимо, но интервал не исключает смещение больше порога: проверка слабая)"
         else:
             r["status"] = "ok"
 
 
+# Флаги, которые ломают вывод (данные, доставка, фон до запуска), и флаги, которые его ослабляют.
+BLOCKING_CHECKS = ("Покрытие", "Сопоставимость рекламной доставки", "Недолёты", "Всплески", "Хвост данных",
+                   "Выполнение плана", "Фейковый запуск")
+
+
 def _verdict(rows: list, main: dict, out: dict) -> dict:
     flags = [r["check"] for r in rows if r["status"] == "flag"]
+    blocking = [f for f in flags if f.startswith(BLOCKING_CHECKS)]
+    soft = [f for f in flags if f not in blocking]
     watch = [r["check"] for r in rows if r["status"] == "watch"]
     lo, hi = main["percent_lift_ci"]
     pg = out.get("placebo_geo", {})
     cons_zero = "ci_lift" in pg and pg["ci_lift"][0] <= 0 <= pg["ci_lift"][1]
-    if flags:
-        v, why = "не доверять без разбора", "флаги: " + "; ".join(flags)
+    if blocking:
+        v, why = "не доверять без разбора", "блокирующие флаги: " + "; ".join(blocking)
+    elif soft:
+        v, why = "осторожно", "ослабляющие флаги: " + "; ".join(soft)
     elif (lo > 0 or hi < 0) and cons_zero:
-        v, why = "осторожно", "интервал GeoX без нуля, а консервативное плацебо по регионам включает 0"
+        v, why = "осторожно", "интервал GeoX без нуля, а описательное плацебо по регионам включает 0"
     elif watch:
         v, why = "можно опираться, с замечаниями", "насторожиться: " + "; ".join(watch)
     else:
         v, why = "можно опираться", "проверки без флагов"
-    return {"check": "ВЕРДИКТ", "result": v, "status": "info", "note": why, "_p": None, "_material": None}
+    return {"check": "ВЕРДИКТ", "result": v, "status": "info", "note": why, "_p": None, "_material": None, "_weak": False}
 
 
 def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict | None = None,
@@ -422,7 +469,8 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
                     placebo_panels: Mapping[str, gt.GeoPanel] | None = None, near_control: Sequence[str] = (),
                     fake_shifts: Sequence[int] | None = None, pre_lengths: Sequence[int] | None = None,
                     alt_methods: Sequence[str] = ("did", "sdid"), n_perm: int = 300, alpha: float = 0.1,
-                    seed: int = 0, delivery_audit: Mapping | None = None) -> dict:
+                    seed: int = 0, delivery_audit: Mapping | None = None, margin: float | None = None,
+                    design_data_end=None) -> dict:
     """Проверки валидности результата GeoX. Каждая отвечает на вопрос «можно ли верить эффекту».
 
     1. Фейковый запуск (GeoX на данных ДО теста, окно той же длины, сдвинутое назад на fake_shifts дней):
@@ -455,12 +503,18 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
                  f"({main['percent_lift_ci'][0]:+.2%}…{main['percent_lift_ci'][1]:+.2%}), p = {main['p_value']:.3f}", None,
                  "интервал GeoX")]
     out: dict = {"main": main}
-    mat = max(0.25 * abs(main["percent_lift"]), 0.005)   # «существенный» размер для флага
+    # порог «существенного» смещения: заранее заданный бизнес-порог (окупаемость или MDE), не от результата —
+    # иначе смещённо большой эффект сам себе поднимает планку
+    mat = margin if margin is not None else max(0.25 * abs(main["percent_lift"]), 0.005)
+    if margin is None:
+        rows.append(_row("Порог существенности", f"{mat:.2%} (от эффекта)", None,
+                         "не задан margin: порог взят от результата — задайте окупаемость или MDE из дизайна"))
     coverage = main.get("coverage")
     if coverage is not None:
         rows.append(_row("Покрытие планового тестового периода",
                          f"{len(coverage['used_dates'])} из {coverage['expected_dates']}",
-                         coverage["complete"], "при пропусках показать даты, группы и статус догрузки"))
+                         not coverage["missing_dates"],
+                         "исключённые даты — в отчёт; флаг только за пропуски без объяснения: показать даты, группы и статус догрузки"))
     out["ad_delivery"] = delivery_audit if delivery_audit is not None else {"status": "unverified"}
     delivery_status = out["ad_delivery"]["status"]
     rows.append(_row("Сопоставимость рекламной доставки", delivery_status,
@@ -495,11 +549,19 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
     for f in fakes:
         if "p_value" in f:
             label = " (год назад, сезон)" if f.get("shift") == 364 else ""
+            fe_ = pd.Timestamp(f["start"]) + pd.Timedelta(days=test_len - 1)
+            in_sample = design_data_end is None or fe_ <= pd.Timestamp(design_data_end)
+            f["in_sample"] = bool(in_sample)
+            note = "эффекта быть не должно"
+            if in_sample:
+                note += ("; окно внутри данных отбора дизайна — «ок» тут слабое свидетельство "
+                         "(дизайн подобран под эту историю), флаг — сильное")
             rows.append(_row(f"Фейковый запуск {f['start']}{label}", f"lift {f['lift']:+.2%}, p = {f['p_value']:.3f}",
-                             None, "эффекта быть не должно", p=f["p_value"], material=abs(f["lift"]) >= mat))
+                             None, note, p=f["p_value"], material=abs(f["lift"]) >= mat,
+                             ci=f["ci"], margin=mat))
 
     # 2. плацебо по регионам
-    law = law_from_geox_design(design, p)
+    law = law_from_geox_design(design, p, cell)
     try:
         if cell != next(iter(design.designs)):
             raise ValueError("Описательное плацебо рассчитано только для первой ячейки дизайна.")
@@ -532,7 +594,7 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
             out["placebo_metrics"][name] = {"lift": r["percent_lift"], "ci": r["percent_lift_ci"], "p_value": r["p_value"]}
             rows.append(_row(f"Плацебо-метрика «{name}»", f"lift {r['percent_lift']:+.2%}, p = {r['p_value']:.3f}",
                              None, "воздействие не должно её менять", p=r["p_value"],
-                             material=abs(r["percent_lift"]) >= mat))
+                             material=abs(r["percent_lift"]) >= mat, ci=r["percent_lift_ci"], margin=mat))
         except Exception as ex:  # noqa: BLE001
             out["placebo_metrics"][name] = {"error": str(ex)[:200]}
 
@@ -652,7 +714,7 @@ def validity_checks(panel: gt.GeoPanel, design, test_start, test_end, main: dict
     _holm_status(rows, alpha)
     rows.insert(0, _verdict(rows, main, out))
     out["verdict"] = rows[0]["result"]
-    out["summary"] = pd.DataFrame(rows).drop(columns=["_p", "_material"])
+    out["summary"] = pd.DataFrame(rows).drop(columns=["_p", "_material", "_weak"])
     return out
 
 
@@ -667,13 +729,14 @@ def data_tail_check(panel: gt.GeoPanel, treat_geos: Sequence[str], control_geos:
     both = panel.mask(list(treat_geos) + list(control_geos))
     complete = ~np.isnan(panel.values[:, both]).any(1)
     idx = np.where((panel.dates <= e) & complete)[0]
-    if len(idx) < days or idx[-days] < 7 * weeks:
+    step = 1 if panel.meta.get("freq") == "W" else 7          # «тот же день недели» на недельных данных
+    if len(idx) < days or idx[-days] < step * weeks:
         return {"note": "мало истории для проверки"}
     last = idx[-days:]
     res = {"days": days}
     for name, geos in (("treat", treat_geos), ("control", control_geos)):
         y = panel.values[:, panel.mask(geos)].sum(1)          # NaN, если в дне есть пропуск
-        ref = np.array([[y[i - 7 * w] for w in range(1, weeks + 1)] for i in last])
+        ref = np.array([[y[i - step * w] for w in range(1, weeks + 1)] for i in last])
         res[f"ratio_{name}"] = float(y[last].sum() / max(np.nansum(np.nanmedian(ref, 1)), 1e-12))
     rt, rc = res["ratio_treat"], res["ratio_control"]
     res["ok"] = bool(min(rt, rc) >= min_ratio)
@@ -707,6 +770,7 @@ def click_leakage_check(clicks: gt.GeoPanel, treat_geos: Sequence[str], max_shar
     регионам из отчёта кабинета. Директ таргетирует по широким сигналам (командировки, интерес к
     другому городу), поэтому часть кликов приходит из нетестовых регионов. > max_share — сузить
     таргетинг, добавить регионы-исключения, проверить настройки, учесть в интерпретации."""
+    treat_geos = [gt._geo_str(g) for g in treat_geos]
     tot = float(np.nansum(clicks.values))
     inside = float(np.nansum(clicks.values[:, clicks.mask([g for g in treat_geos if g in set(clicks.geos)])]))
     share = 1 - inside / tot if tot > 0 else float("nan")
@@ -739,40 +803,57 @@ def spend_plan_check(spend: gt.GeoPanel, treat_geos: Sequence[str], control_geos
 
 def decision_rule(main: dict, checks: dict | None = None, breakeven_lift: float | None = None,
                   target_iroas: float | None = None, experiment: str = "holdback") -> dict:
-    """Исход по таблице решений дизайна. Порядок: сначала данные и проверки, потом интервал.
+    """Исход по таблице решений дизайна. Порядок: сначала данные и проверки, потом интервал против
+    окупаемости — и нижняя, и верхняя граница.
 
-    - checks (validity_checks) с вердиктом «не доверять без разбора» → «данные/проверки сломаны: вывода нет»;
-    - интервал (iROAS, если задан target_iroas и он посчитан; иначе lift против breakeven_lift, по умолчанию 0)
-      целиком выше окупаемости → «эффект есть и окупается»;
-    - выше 0, но захватывает зону неокупаемости → «эффект есть, окупаемость не доказана»;
-    - включает 0 → «нет ответа» (не «не работает»): эффект меньше MDE или его нет;
-    - целиком ниже 0 → «вред / ошибка плана».
+    Окупаемость задаётся явно: breakeven_lift (lift, при котором доп. маржа = доп. расходу) или
+    target_iroas (= 1 / маржинальность; для маркетплейса — 1 / take rate). Без неё правило не скажет
+    «окупается», только «эффект есть».
+    - нижняя граница ≥ окупаемости → «эффект есть и окупается»;
+    - верхняя граница < окупаемости → «не окупается даже в лучшем случае» (если и верхняя < 0 — вред);
+    - нижняя > 0, верхняя ≥ окупаемости → «эффект есть, окупаемость не определена»;
+    - интервал с нулём, верхняя ≥ окупаемости → «нет ответа»; эффекты выше верхней границы исключены.
     Для go-dark эффект выключения отрицательный: знак разворачивается (польза рекламы = −lift).
-    «Осторожно» в вердикте проверок → вывод читается по консервативному интервалу (плацебо по регионам).
-    """
+    Вердикт «не доверять без разбора» → вывода нет; «осторожно» → исход понижается до «только
+    обратимое решение (раскатка с холдаутом) или повтор»: описательное плацебо по регионам не даёт
+    гарантированного интервала, поэтому решение по нему не принимается."""
     sign = -1.0 if experiment == "go_dark" else 1.0
     lo, hi = sorted(sign * x for x in main["percent_lift_ci"])
     basis = "интервал GeoX"
     verdict = (checks or {}).get("verdict")
     if verdict == "не доверять без разбора":
         return {"outcome": "проверки не пройдены: вывода нет", "basis": "validity_checks",
-                "next": "разобрать флаги (references/validity.md), исправить данные или дизайн"}
-    if verdict == "осторожно" and "ci_lift" in (checks or {}).get("placebo_geo", {}):
-        lo, hi = sorted(sign * x for x in checks["placebo_geo"]["ci_lift"])
-        basis = "консервативный интервал (плацебо по регионам)"
-    be, unit = (breakeven_lift or 0.0), "lift"
-    if target_iroas is not None and main.get("iroas_ci") and verdict != "осторожно":
+                "next": "разобрать блокирующие флаги (references/validity.md), исправить данные или дизайн"}
+    be, unit = breakeven_lift, "lift"
+    if target_iroas is not None and main.get("iroas_ci"):
         lo, hi = main["iroas_ci"]
         be, unit, basis = target_iroas, "iROAS", "интервал iROAS GeoX"
-    if lo > be:
+    zero = 0.0
+    if be is None:
+        if lo > zero:
+            out = "эффект есть; окупаемость не оценивалась (задайте breakeven_lift или target_iroas)"
+        elif hi < zero:
+            out = "вред или ошибка плана: проверить выполнение и данные"
+        else:
+            out = f"нет ответа: эффект не отличим от нуля; эффекты выше {hi:+.1%} исключены"
+    elif lo >= be:
         out = "эффект есть и окупается"
-    elif lo > 0:
-        out = "эффект есть, окупаемость не доказана"
-    elif hi < 0:
+    elif hi < zero and unit == "lift":
         out = "вред или ошибка плана: проверить выполнение и данные"
+    elif hi < be:
+        out = ("эффект есть, но не окупается даже в лучшем случае" if lo > zero
+               else "не окупается: даже верхняя граница ниже окупаемости")
+    elif lo > zero:
+        out = "эффект есть, окупаемость не определена: удлинить тест или решать по марже с риском"
     else:
-        out = "нет ответа: эффект не отличим от нуля (меньше MDE или его нет)"
-    return {"outcome": out, "basis": basis, "interval": (lo, hi), "breakeven": be, "unit": unit}
+        out = (f"нет ответа: эффект не отличим от нуля, окупаемость возможна; эффекты выше "
+               f"{hi:+.1%}{'' if unit == 'lift' else ' iROAS'} исключены — удлинить или повторить тест")
+    res = {"outcome": out, "basis": basis, "interval": (lo, hi), "breakeven": be, "unit": unit,
+           "excluded_above": hi}
+    if verdict == "осторожно":
+        res["outcome"] = "осторожно — " + out + "; решение только обратимое (раскатка с холдаутом 1–3 регионов) или повтор"
+        res["note"] = (checks or {}).get("summary", pd.DataFrame()).iloc[0]["note"] if "summary" in (checks or {}) else ""
+    return res
 
 
 def meridian_calibration(channel: str, kpi_type: str = "revenue") -> str:

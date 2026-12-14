@@ -42,3 +42,24 @@
 - **Ограничьте перенос.** Укажите какие гео, период, каналы и уровни бюджета участвовали. Отдельно оцените, какая часть рынка похожа на экспериментальную выборку, и обоснуйте перенос на новые страны, другие сезоны или иные уровни бюджета. Для MMM зафиксируйте окно, тип KPI, валюту и масштаб вмешательства.
 
 Источники: [исследование Meridian GeoX](https://research.google/pubs/meridian-geox-an-open-source-framework-for-precision-and-efficiency-in-geo-experiments/), [публичное обсуждение плацебо GeoX](https://github.com/google/meridian-geox/issues/28), [Google iROAS в парном геотесте](https://research.google/pubs/robust-causal-inference-for-incremental-return-on-ad-spend-with-randomized-paired-geo-experiments/).
+
+## Что ещё делают в индустрии (обзор декабря 2026)
+
+| Кто | Что делают | Что взято в скил |
+| --- | --- | --- |
+| [Google Ads, Conversion Lift по географии](https://support.google.com/google-ads/answer/14097193) | свои зоны Google Marketing Areas (кластеризация против перетеканий), holdback и go-dark, оценка выполнимости вместо минимального бюджета | сравнить свой тест со встроенным; помнить, что поездки между зонами занижают lift |
+| [Google Ads, байесовский Conversion Lift](https://support.google.com/google-ads/answer/16627074) | априорные данные из прошлых исследований рекламодателя, «уверенность в lift», 80% интервалы | их результат не нейтрален к прошлому: рядом с ним — свой частотный тест |
+| [Spotify Confidence](https://confidence.spotify.com/rfp/rfp-geo-lift) | 5 вопросов к любому инструменту: оценщик, проверки подгонки и плацебо, выбор контроля, непараметрический вывод, мощность для гео | чек-лист при выборе вендора |
+| [Measured](https://support.measured.com/article/wxdipxvthy-geo-test-overview) | рынки с ~50% конверсий никогда не тестируются, тесты 4–8 недель, результат сдвигается неделю после конца | крупнейшие рынки — постоянно вне теста (`references/geography.md`, раздел 5) |
+| [Haus: 640 тестов Meta](https://haus.io/blog/the-meta-report-lessons-from-640-haus-incrementality-experiments) | в среднем 19 дней + 9 дней окна; треть эффекта — в офлайне и маркетплейсах | ориентиры срока; KPI — все каналы продаж |
+| [Haus: фиксированные гео](https://haus.io/blog/haus-launches-fixed-geo-tests-to-measure-billboards-regional-and-ooh-activations) | синтетический контроль для наружки, регионального ТВ, открытий магазинов | ветка «без рандомизации» (`references/methods.md`, раздел 9) |
+| [Netflix](https://www.cmswire.com/digital-marketing/how-does-netflix-measure-marketing-channels-a-b-testing-misses/), [DoorDash](https://careersatdoordash.com/?p=8524) | ререндомизация рынков до баланса; включение и выключение по графику (switchback), когда рынков мало или гео не таргетируется | тест во времени для Москвы |
+| [BCG, банк](https://www.bcg.com/x/the-multiplier/geo-based-incrementailty-testing-at-scale-in-banking) | исключили Торонто из-за поездок, кластеры по интенсивности поездок, ограничение по мощности отделений | ограничители по операционной мощности (отдел продаж, склады) |
+| [Expedia](https://medium.com/expedia-group-tech/measuring-marketing-success-the-power-of-incrementality-and-geo-testing-1acd4291545d) | проверка автокорреляции до теста и схождения групп после | `reconvergence_check` |
+| [Матемаркетинг'26](https://www.retail.ru/rbc/pressreleases/kak-marketologi-izmeryayut-effekt-reklamy-i-polzu-ii-itogi-matemarketinga-26/) | Авито сверяет измерение ТВ с региональными тестами; RWB — синтетический контроль на категориях, где A/B невозможен | региональный тест как эталон для других методов |
+| [Alvarez, Ferman, Wüthrich (2025)](https://arxiv.org/html/2504.19841v2) | обзор вывода при малом числе тестовых единиц | правила `references/methods.md`, раздел 10 |
+| [mlsynth GEOX](https://mlsynth.readthedocs.io/en/latest/replications/geox.html) | проверка: MDE лучшего дизайна обещал 80% мощности, дал 45% | планировать по MDE из симуляции на истории |
+| [Abadie & Zhao (2026)](https://economics.mit.edu/sites/default/files/2026-02/Synthetic%20Controls%20for%20Experimental%20Design%20Feb%202026.pdf) | выбор тестовых рынков синтетическим контролем, «пустые» периоды для плацебо | рекомендация для 1–5 рынков |
+| [Spotify: заражённые доноры](https://arxiv.org/html/2406.11399v1), [пространственные априорные (2025)](https://arxiv.org/pdf/2501.08231) | контрольный регион, вышедший за прогноз по другим контрольным, — заражён; вес контроля убывает с расстоянием | идея следующей проверки перетеканий; не встроено |
+
+Цифры вендоров — из их собственных данных, независимо не проверены.
