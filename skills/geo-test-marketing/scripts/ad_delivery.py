@@ -55,7 +55,10 @@ def audit_ad_delivery(
         data = frame.loc[:, [*keys, *names]].copy()
         if data[keys].isna().any().any():
             raise ValueError("Пустые ключи в рекламной выгрузке.")
-        data["date"] = pd.to_datetime(data["date"]).dt.normalize()
+        data["date"] = pd.to_datetime(data["date"])
+        if getattr(data["date"].dt, "tz", None) is not None:   # местное время выгрузки, без сдвига в UTC
+            data["date"] = data["date"].dt.tz_localize(None)
+        data["date"] = data["date"].dt.normalize()
         for key in keys[1:]:
             data[key] = data[key].astype(str)
         data = data[data.date.isin(expected.levels[0]) & data.geo.isin(geo_to_arm)].copy()

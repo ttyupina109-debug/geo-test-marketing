@@ -8,6 +8,7 @@ import math
 import sys
 from pathlib import Path
 
+import os
 import numpy as np
 import pandas as pd
 from scipy import optimize, stats
@@ -538,11 +539,14 @@ def test_fake_launch_detects_divergence():
 # ======================================================================
 
 def _geox():
+    """GeoX или None (проверки пропускаются). В CI (REQUIRE_GEOX=1) отсутствие GeoX — ошибка, а не пропуск."""
     try:
         import geox_tools as gx  # noqa: F401
     except Exception:  # noqa: BLE001
-        return None
-    return gx if gx.HAS_GEOX else None
+        gx = None
+    if (gx is None or not gx.HAS_GEOX) and os.environ.get("REQUIRE_GEOX") == "1":
+        raise RuntimeError("REQUIRE_GEOX=1, но meridian-geox не импортируется")
+    return gx if gx is not None and gx.HAS_GEOX else None
 
 
 def test_geox_frame_and_constraints():
@@ -592,10 +596,15 @@ def test_reconvergence_and_per_geo():
     hi = pg.set_index("geo").loc[list(q2.geos[t][:4]), "lift"]
     lo = pg.set_index("geo").loc[list(q2.geos[t][4:]), "lift"]
     ok = r["days_to_reconverge"] is not None and 3 <= r["days_to_reconverge"] <= 18 and abs(r["gap_in_test"] - 0.10) < 0.03
-    ok = ok and (r0["days_to_reconverge"] or 0) <= 7 and hi.min() > lo.max()
+    ok = ok and (r0["days_to_reconverge"] or 0) <= 7 and hi.min() > lo.max() and not r0["effect_persists"]
+    q3 = gt.GeoPanel(p.dates, p.geos, p.values.copy(), "revenue")
+    q3.values[:, t] *= (1 + np.where(days >= 150, np.where(days < 178, 0.10, 0.08), 0.0))[:, None]  # +8% держится
+    r3 = gt.reconvergence_check(q3, q3.geos[t], q3.geos[~t], q3.dates[150], q3.dates[177])
+    ok = ok and r3["effect_persists"] and r3["days_to_reconverge"] is None
     report("Схождение групп после теста (ROPE) и эффект по гео", ok,
            f"с переносом: сошлись через {r['days_to_reconverge']} дн., разрыв в тесте {r['gap_in_test']:+.1%}; "
-           f"без эффекта: {r0['days_to_reconverge']} дн.; по гео: {hi.min():+.1%}…{hi.max():+.1%} против {lo.min():+.1%}…{lo.max():+.1%}")
+           f"без эффекта: {r0['days_to_reconverge']} дн.; остаточный +8% (на фоне дрейфа −2%): {r3['post_effect']:+.1%} "
+           f"({r3['post_effect_ci'][0]:+.1%}…{r3['post_effect_ci'][1]:+.1%}), не сошлись; по гео: {hi.min():+.1%}…{hi.max():+.1%} против {lo.min():+.1%}…{lo.max():+.1%}")
 
 
 def test_click_leakage():
@@ -615,28 +624,41 @@ def test_click_leakage():
 def test_holm_and_verdict_rules():
     import geox_tools as gx
     adj = gx._holm([0.01, 0.04, 0.03])
-    rows = [gx._row("a", "", None, "", p=0.01, material=True), gx._row("b", "", None, "", p=0.04, material=True),
-            gx._row("c", "", None, "", p=0.03, material=False)]
+    rows = [gx._row("Фейковый запуск a", "", None, "", p=0.01, material=True),
+            gx._row("Плацебо-метрика b", "", None, "", p=0.04, material=True),
+            gx._row("c", "", None, "", p=0.03, material=False),
+            gx._row("Фейковый запуск d", "", None, "", p=0.6, material=True, ci=(-0.08, 0.12), margin=0.03)]
     gx._holm_status(rows, 0.1)
-    ok = np.allclose(adj, [0.03, 0.06, 0.06]) and [r["status"] for r in rows] == ["flag", "flag", "watch"]
+    ok = np.allclose(adj, [0.03, 0.06, 0.06]) and [r["status"] for r in rows] == ["flag", "flag", "watch", "watch"]
     v = gx._verdict(rows, {"percent_lift_ci": (0.01, 0.05)}, {})
-    ok = ok and v["result"] == "не доверять без разбора"
-    report("Поправка Холма для проверок с p-value и вердикт", ok, f"Холм {np.round(adj, 3).tolist()}, вердикт «{v['result']}»")
+    soft = gx._verdict(rows[1:], {"percent_lift_ci": (0.01, 0.05)}, {})
+    ok = ok and v["result"] == "не доверять без разбора" and soft["result"] == "осторожно"
+    report("Поправка Холма, слабые проверки и два уровня флагов", ok,
+           f"Холм {np.round(adj, 3).tolist()}; фейк с флагом → «{v['result']}», только плацебо-метрика → «{soft['result']}»; "
+           "незначимый фейк с широким интервалом → watch")
 
 
 def test_decision_rule():
     import geox_tools as gx
     m = {"percent_lift_ci": (0.03, 0.09), "iroas_ci": (1.5, 4.0)}
-    cases = [gx.decision_rule(m, breakeven_lift=0.02)["outcome"],
-             gx.decision_rule(m, target_iroas=2.0)["outcome"],
-             gx.decision_rule({"percent_lift_ci": (-0.02, 0.05)})["outcome"],
-             gx.decision_rule({"percent_lift_ci": (-0.08, -0.03)}, experiment="go_dark")["outcome"],
-             gx.decision_rule(m, {"verdict": "не доверять без разбора"})["outcome"],
-             gx.decision_rule(m, {"verdict": "осторожно", "placebo_geo": {"ci_lift": (-0.01, 0.1)}})["outcome"]]
-    ok = (cases[0].startswith("эффект есть и окупается") and cases[1].startswith("эффект есть, окупаемость")
-          and cases[2].startswith("нет ответа") and cases[3].startswith("эффект есть и окупается")
-          and cases[4].startswith("проверки не пройдены") and cases[5].startswith("нет ответа"))
-    report("Правило решения: окупаемость, iROAS, go-dark, флаги проверок", ok, "; ".join(cases))
+    cases = {
+        "окупается": gx.decision_rule(m, breakeven_lift=0.02)["outcome"],
+        "iroas не определена": gx.decision_rule(m, target_iroas=2.0)["outcome"],
+        "без окупаемости": gx.decision_rule(m)["outcome"],
+        "не окупается при эффекте": gx.decision_rule(m, breakeven_lift=0.12)["outcome"],
+        "0…+2% при окупаемости 5%": gx.decision_rule({"percent_lift_ci": (-0.01, 0.02)}, breakeven_lift=0.05)["outcome"],
+        "нет ответа": gx.decision_rule({"percent_lift_ci": (-0.02, 0.05)}, breakeven_lift=0.01)["outcome"],
+        "go-dark": gx.decision_rule({"percent_lift_ci": (-0.08, -0.03)}, breakeven_lift=0.02, experiment="go_dark")["outcome"],
+        "флаги": gx.decision_rule(m, {"verdict": "не доверять без разбора"})["outcome"],
+        "осторожно": gx.decision_rule(m, {"verdict": "осторожно"}, breakeven_lift=0.02)["outcome"]}
+    exp = {"окупается": "эффект есть и окупается", "iroas не определена": "эффект есть, окупаемость не определена",
+           "без окупаемости": "эффект есть; окупаемость не оценивалась",
+           "не окупается при эффекте": "эффект есть, но не окупается",
+           "0…+2% при окупаемости 5%": "не окупается: даже верхняя", "нет ответа": "нет ответа",
+           "go-dark": "эффект есть и окупается", "флаги": "проверки не пройдены", "осторожно": "осторожно — эффект есть и окупается"}
+    ok = all(cases[k].startswith(v) for k, v in exp.items()) and "исключены" in cases["нет ответа"]
+    report("Правило решения: обе границы против окупаемости, без окупаемости «окупается» не говорит", ok,
+           "; ".join(f"{k}: {v}" for k, v in cases.items()))
 
 
 def test_data_tail_and_spend_plan():
@@ -726,7 +748,9 @@ def test_geox_analysis_and_checks():
     ok = ok and rt["ci_lift"][0] <= 0.06 <= rt["ci_lift"][1]
     ok = ok and summ.loc["Плацебо-метрика «другая категория»", "status"] == "flag"
     ok = ok and len(fakes) >= 2 and all(abs(f["lift"]) < 0.03 for f in fakes)
-    ok = ok and summ.index[0] == "ВЕРДИКТ" and summ.loc["ВЕРДИКТ", "result"] == "не доверять без разбора"
+    # плацебо-метрика — ослабляющий флаг: вывод «осторожно», решение только обратимое
+    ok = ok and summ.index[0] == "ВЕРДИКТ" and summ.loc["ВЕРДИКТ", "result"] == "осторожно"
+    ok = ok and gx.decision_rule(m, v, breakeven_lift=0.02)["outcome"].startswith("осторожно")
     report("GeoX: lift найден, фейковые запуски малы, плацебо-метрика с эффектом помечена", ok,
            f"lift {m['percent_lift']:+.2%} ({m['percent_lift_ci'][0]:+.2%}…{m['percent_lift_ci'][1]:+.2%}), "
            f"A/A {aa['percent_lift']:+.2%}, плацебо по регионам {rt['ci_lift'][0]:+.2%}…{rt['ci_lift'][1]:+.2%}; "
@@ -828,6 +852,51 @@ def test_rerandomization_rejects_revised_history():
     assert "Предпериод назначения изменился" in result["randomization"]["error"]
     assert np.isfinite(result["estimate"]["effect"])
     report("Ревизия истории блокирует рандомизационный вывод и оставляет оценку", True, result["randomization"]["error"])
+
+
+def test_messy_exports_and_degenerate_inputs():
+    """Грязные выгрузки (цикл 4): часовой пояс, недельные данные из дневных, коды регионов числами,
+    нулевой контроль, пропуск в тестовом гео при рандомизации, интервал SDID."""
+    import geox_tools as gx
+    tz = pd.DataFrame({"date": pd.to_datetime(["2026-03-02 01:00", "2026-03-03 01:00"]).tz_localize("Europe/Moscow"),
+                       "geo": [77.0, 77.0], "v": [1.0, 2.0]})
+    p_tz = gt.GeoPanel.from_long(tz, "date", "geo", "v")
+    d = pd.DataFrame({"date": pd.date_range("2026-03-04", "2026-03-24"), "geo": "a", "v": 1.0})
+    w = gt.GeoPanel.from_long(d, "date", "geo", "v", freq="W")
+    ok = [str(x) for x in p_tz.dates] == ["2026-03-02", "2026-03-03"] and list(p_tz.geos) == ["77"]
+    ok = ok and np.isnan(w.values[0, 0]) and np.isnan(w.values[-1, 0]) and w.values[1, 0] == 7
+    ok = ok and w.meta["freq"] == "W" and np.array_equal(w.to_weekly().values, w.values, equal_nan=True)
+    dup = pd.DataFrame({"date": ["2026-03-02", "2026-03-02"], "geo": ["a", "a"], "v": [10, 10]})
+    try:
+        gt.GeoPanel.from_long(dup, "date", "geo", "v", freq="W")
+        ok = False
+    except ValueError:
+        pass
+    clicks = gt.GeoPanel(pd.date_range("2026-03-02", periods=3), ["0", "1", "2"], np.full((3, 3), 10.0))
+    ok = ok and abs(gx.click_leakage_check(clicks, [0, 1])["outside_share"] - 1 / 3) < 1e-9
+    p = simulate_panel(G=12, T=80, seed=3)
+    t = np.arange(12) < 4
+    pre, post = np.arange(80) < 60, np.arange(80) >= 60
+    Y0 = p.values.copy()
+    Y0[:, ~t] = 0.0
+    try:
+        gt.estimate_effect(Y0, t, ~t, pre, post, "sc")
+        ok = False
+    except ValueError:
+        pass
+    law = gt.assign_random(share=4 / 12)
+    q = p.copy()
+    q.values[70, 0] = np.nan                       # пропуск в реально тестовом гео в тесте
+    a, b, _, _ = gt._stat_parts(q.values, t, ~t, pre, post, "did", t, None)
+    Yd = q.values.copy()
+    Yd[np.ix_(post, t)] /= 1.2
+    exact = gt.estimate_effect(Yd, t, ~t, pre, post, "did")["effect"]
+    ok = ok and abs((a + b / 1.2) - exact) < 1e-6 * max(1, abs(exact))
+    rs = gt.randomization_test(p, p.geos[t], law, pre, post, "sdid", n_perm=19)
+    ok = ok and np.isnan(rs["ci_lift"][0]) and "SDID" in rs["warning"]
+    report("Грязные выгрузки и вырожденные входы", ok,
+           "часовой пояс без сдвига дня; неполные недели — NaN; 77.0 → «77»; id регионов числами; "
+           "нулевой контроль — ошибка; пропуск в тестовом гео не ломает рандомизацию; интервал SDID не строится")
 
 
 if __name__ == "__main__":

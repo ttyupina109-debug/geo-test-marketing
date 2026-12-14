@@ -48,7 +48,7 @@ import pandas as pd
 from scipy import optimize, stats
 
 __all__ = [
-    "GeoPanel",
+    "panel_cols", "GeoPanel",
     # 0. данные
     "panel_quality_report", "clean_panel", "analysis_coverage",
     # 1. метрика
@@ -74,6 +74,24 @@ METHODS = ("did", "sc", "sdid", "tm")  # TBR — через Meridian GeoX (geox_
 # 0. Панель данных
 # ======================================================================
 
+def _geo_str(g) -> str:
+    """Код гео как строка: 77 и 77.0 → "77" (коды регионов из Excel часто приходят числами)."""
+    if isinstance(g, (float, np.floating)) and np.isfinite(g) and float(g).is_integer():
+        return str(int(g))
+    return str(g)
+
+
+def _naive_local_dates(col) -> pd.Series:
+    """Даты без часового пояса в местном времени выгрузки: 2026-03-02 01:00+03:00 → 2026-03-02.
+    Иначе numpy переводит в UTC и дата съезжает на день назад."""
+    s = pd.Series(col)
+    if not pd.api.types.is_datetime64_any_dtype(s):
+        s = pd.to_datetime(s)
+    if getattr(s.dt, "tz", None) is not None:
+        s = s.dt.tz_localize(None)
+    return s.dt.normalize()
+
+
 class GeoPanel:
     """Панель «дата × гео».
 
@@ -83,7 +101,7 @@ class GeoPanel:
 
     def __init__(self, dates, geos, values, name: str = "metric", meta: dict | None = None):
         self.dates = np.asarray(dates, dtype="datetime64[D]").ravel()
-        self.geos = np.asarray([str(g) for g in geos])
+        self.geos = np.asarray([_geo_str(g) for g in geos])
         self.values = np.array(values, dtype=float)
         self.name = name
         self.meta = dict(meta or {})
@@ -99,6 +117,9 @@ class GeoPanel:
         if np.any(np.diff(self.dates).astype(int) <= 0):
             order = np.argsort(self.dates)
             self.dates, self.values = self.dates[order], self.values[order]
+        if "freq" not in self.meta and len(self.dates) >= 2:
+            steps = np.unique(np.diff(self.dates).astype(int))
+            self.meta["freq"] = "W" if set(steps.tolist()) <= {7, 14, 21, 28} and 7 in steps else "D"
 
     # --- создание ---
     @classmethod
@@ -115,12 +136,18 @@ class GeoPanel:
         d = df[[date, geo, value]].copy()
         if d.empty or d[[date, geo]].isna().any().any():
             raise ValueError("Нужна непустая таблица без пустых ключей даты и гео.")
-        d[date] = pd.to_datetime(d[date]).dt.normalize()
+        d[date] = _naive_local_dates(d[date])
+        d[geo] = d[geo].map(_geo_str)
         d[value] = pd.to_numeric(d[value]).replace([np.inf, -np.inf], np.nan)
-        if freq == "W":
-            d[date] = d[date] - pd.to_timedelta(d[date].dt.weekday, unit="D")
         dup = d.duplicated([date, geo]).sum()
-        if dup and duplicates == "error" and freq == "D":
+        if freq == "W" and d[date].dt.day_of_week.nunique() > 1:
+            # дневные (или смешанные) данные → недели: неполные крайние недели становятся NaN, а не «провалом»
+            daily = cls.from_long(df.assign(**{date: d[date], geo: d[geo]}), date, geo, value,
+                                  duplicates=duplicates, freq="D", name=name)
+            return daily.to_weekly()
+        if freq == "W":
+            d[date] = d[date] - pd.to_timedelta(d[date].dt.day_of_week, unit="D")
+        if dup and duplicates == "error":
             raise ValueError(f"{dup} повторов (дата, гео). Если это части дня — duplicates='sum'; если дубли "
                              "выгрузки — удалите их; иначе выясните причину.")
         grouped = d.groupby([date, geo], observed=True)[value]
@@ -177,9 +204,12 @@ class GeoPanel:
         return self.values.sum(axis=1)
 
     def to_weekly(self) -> "GeoPanel":
-        """Дни → недели (понедельник). Неполная неделя или неделя с пропуском → NaN."""
+        """Дни → недели (понедельник). Неполная неделя или неделя с пропуском → NaN.
+        Панель, уже недельная, возвращается копией."""
+        if self.meta.get("freq") == "W":
+            return self.copy()
         df = pd.DataFrame(self.values, index=pd.to_datetime(self.dates), columns=self.geos)
-        wk = df.index - pd.to_timedelta(df.index.weekday, unit="D")
+        wk = df.index - pd.to_timedelta(df.index.day_of_week, unit="D")
         s = df.groupby(wk).sum(min_count=1)
         cnt = df.notna().groupby(wk).sum()
         s = s.where(cnt == 7)
@@ -1286,6 +1316,10 @@ def estimate_effect(Y: np.ndarray, treat: np.ndarray, control: np.ndarray, pre: 
     pre, post = _prep_rows(Y, pre, post, np.where(used)[0])
     if pre.sum() < 3 or post.sum() < 1:
         raise ValueError("Мало полных дат в предпериоде или тесте.")
+    xc = Y[np.ix_(pre, control)]
+    if not np.isfinite(xc).all() or np.nanmax(np.abs(xc)) == 0:
+        raise ValueError("Контроль на предпериоде нулевой: контрфакт не построить "
+                         "(нет данных по контрольным гео или выгрузка сломана).")
     y = Y[:, treat].sum(1)
     out: dict = {"method": method}
     if method == "did":
@@ -1613,14 +1647,16 @@ def _stat_parts(Y: np.ndarray, treat: np.ndarray, control: np.ndarray, pre: np.n
                 method: str, real_treat: np.ndarray, pairs: np.ndarray | None) -> tuple[float, float, float, float]:
     """Разложение эффекта на часть из «реально тестовых» гео (b) и остальное (a):
     effect(δ) = a + b/(1+δ), если значения реально тестовых гео в post делятся на (1+δ).
-    Для did/sc/sdid веса зависят только от предпериода, поэтому эффект линеен по Y[post].
+    Для did/sc веса зависят только от предпериода, поэтому эффект линеен по Y[post]. Для sdid веса по
+    времени зависят от post контроля: разложение верно только при δ = 0 (p-value), интервал не строится.
     Возвращает (a, b, масштаб шума предпериода, контрфакт при δ=0).
     """
     r0 = estimate_effect(Y, treat, control, pre, post, method, pairs=pairs)
     if not real_treat.any():
         return r0["effect"], 0.0, r0["rmse_pre"], r0["counterfactual"]
     Y1 = Y.copy()
-    Y1[np.ix_(post, real_treat)] = 0.0
+    zero = post[:, None] & real_treat[None, :] & ~np.isnan(Y)   # пропуски остаются пропусками
+    Y1[zero] = 0.0
     r1 = estimate_effect(Y1, treat, control, pre, post, method, pairs=pairs)
     a = r1["effect"]
     b = r0["effect"] - a
@@ -1714,10 +1750,14 @@ def randomization_test(panel: GeoPanel, treat_geos: Sequence[str], law: Assignme
     keep = grid[ps > 1 - conf]
     ci = (float(keep.min()), float(keep.max())) if len(keep) else (float("nan"), float("nan"))
     edge = len(keep) and (keep.min() == grid.min() or keep.max() == grid.max())
+    warning = "Интервал упёрся в край сетки — расширьте lift_grid." if edge else None
+    if method == "sdid":
+        ci = (float("nan"), float("nan"))
+        warning = ("Для SDID интервал обращением теста неверен (веса по времени зависят от post): p-value "
+                   "точный, интервал смотрите у DiD или SC.")
     return {"lift": obs["lift"], "effect": obs["effect"], "counterfactual": obs["counterfactual"],
             "p_value": pval(0.0), "ci_lift": ci, "conf": conf, "n_perm": len(P) - 1,
-            "min_p_possible": 1 / len(P),
-            "warning": "Интервал упёрся в край сетки — расширьте lift_grid." if edge else None}
+            "min_p_possible": 1 / len(P), "warning": warning}
 
 
 def time_placebo_test(panel: GeoPanel, treat_geos: Sequence[str], control_geos: Sequence[str], pre: np.ndarray,
@@ -1836,44 +1876,55 @@ def conversion_lag_window(lag_days: Sequence[float], quantile: float = 0.9, min_
 
 
 def reconvergence_check(panel: GeoPanel, treat_geos: Sequence[str], control_geos: Sequence[str], test_start,
-                        test_end, band: tuple[float, float] = (0.1, 0.9), smooth_days: int = 7) -> dict:
-    """Когда тест и контроль снова «сошлись» после теста (идея ROPE из GeoLift).
+                        test_end, margin: float = 0.02, smooth_days: int = 7, conf: float = 0.9) -> dict:
+    """Когда тест и контроль снова «сошлись» после теста и держится ли эффект (идея ROPE из GeoLift).
 
-    Ряд — дневной разрыв log(тест / контроль) минус его среднее на предпериоде. Зона «практически
-    равны» — квантили band этого разрыва на предпериоде (7-дневное среднее). Первый день после теста,
-    с которого скользящее среднее разрыва (только по дням после теста) 3 дня подряд в зоне, — момент схождения.
-    Сколько дней прошло от конца теста — окно после теста для СЛЕДУЮЩИХ тестов этого канала
-    (и признак переноса эффекта, adstock). Не сошлись до конца данных — эффект ещё держится или
-    в одной из групп случилось событие: проверьте гео по отдельности."""
+    Ряд — дневной разрыв log(тест / контроль) минус его среднее на предпериоде.
+    - Схождение: первое полное окно smooth_days дней после теста, начиная с которого среднее разрыва
+      3 окна подряд внутри ±margin. margin — заранее заданный бизнес-порог «практически равны»
+      (по умолчанию 2%), а не шум: полоса шума сходится и при остаточном эффекте.
+    - Остаточный эффект: средний разрыв за все дни после теста и интервал conf по шуму — средним
+      разрывам окон той же длины на предпериоде. Интервал без нуля — эффект держится (перенос,
+      adstock): добавьте эти дни в оценку денег и в окно после теста для следующих тестов."""
     Y = panel.values
     t, c = panel.mask(treat_geos), panel.mask(control_geos)
     rows = _complete_rows(Y[:, t | c])
     ts, te = np.datetime64(test_start, "D"), np.datetime64(test_end, "D")
     pre = (panel.dates < ts) & rows
     after = (panel.dates > te) & rows
-    if pre.sum() < 4 * smooth_days or after.sum() < smooth_days:
+    if pre.sum() < 4 * smooth_days or after.sum() < smooth_days + 2:
         raise ValueError("Мало дней до теста или после него для проверки схождения.")
     gap = np.full(panel.T, np.nan)
     gap[rows] = np.log(np.maximum(Y[rows][:, t].sum(1), 1e-12) / np.maximum(Y[rows][:, c].sum(1), 1e-12))
     gap -= np.nanmean(gap[pre])
-    sm = pd.Series(gap).rolling(smooth_days, min_periods=max(2, smooth_days // 2)).mean().to_numpy()
-    lo, hi = np.nanquantile(sm[pre], band[0]), np.nanquantile(sm[pre], band[1])
     idx = np.where(after)[0]
-    # после теста сглаживаем только послетестовые дни: иначе в окно попадают дни теста
-    sm_post = pd.Series(gap[idx]).rolling(smooth_days, min_periods=1).mean().to_numpy()
-    inside = (sm_post >= lo) & (sm_post <= hi)
-    need = 3
-    start = None
-    for k in range(len(idx) - need + 1):              # 3 дня подряд в зоне
+    sm_post = pd.Series(gap[idx]).rolling(smooth_days, min_periods=smooth_days).mean().to_numpy()
+    lim = np.log1p(margin)
+    inside = np.abs(sm_post) <= lim
+    need, start = 3, None
+    for k in range(smooth_days - 1, len(idx) - need + 1):       # только полные окна
         if inside[k:k + need].all():
-            start = idx[k]
+            start = idx[k - smooth_days + 1]                    # начало первого окна в зоне
             break
     days = int((panel.dates[start] - te) / np.timedelta64(1, "D")) if start is not None else None
+    L = len(idx)
+    gpre = gap[pre]
+    Lw = min(L, len(gpre) // 2)
+    noise = pd.Series(gpre).rolling(Lw).mean().dropna().to_numpy()
+    q_lo, q_hi = np.quantile(noise, [(1 - conf) / 2, (1 + conf) / 2])
+    m_after = float(np.nanmean(gap[idx]))
+    ci = (float(np.expm1(m_after - q_hi)), float(np.expm1(m_after - q_lo)))
+    persists = ci[0] > 0 or ci[1] < 0
     in_test = panel.date_mask(ts, te) & rows
-    return {"band": (float(np.expm1(lo)), float(np.expm1(hi))), "gap_in_test": float(np.expm1(np.nanmean(gap[in_test]))),
+    note = (f"группы сошлись через {days} дн. после теста (±{margin:.0%})" if days is not None
+            else f"до конца данных группы не сошлись в пределах ±{margin:.0%}")
+    if persists:
+        note += f"; после теста эффект держится: {np.expm1(m_after):+.1%} ({ci[0]:+.1%}…{ci[1]:+.1%}) — добавьте в оценку денег"
+    return {"margin": margin, "gap_in_test": float(np.expm1(np.nanmean(gap[in_test]))),
+            "post_effect": float(np.expm1(m_after)), "post_effect_ci": ci, "post_days": L,
+            "effect_persists": bool(persists),
             "gap_last_week": float(np.expm1(np.nanmean(gap[idx[-smooth_days:]]))), "days_to_reconverge": days,
-            "note": (f"группы сошлись через {days} дн. после теста: такое окно брать в следующих тестах" if days is not None
-                     else "до конца данных группы не сошлись: эффект держится или событие в одной из групп")}
+            "note": note}
 
 
 def spillover_check(panel: GeoPanel, treat_geos: Sequence[str], control_geos: Sequence[str],
@@ -1986,7 +2037,7 @@ def analyze_geo_test(panel: GeoPanel, treat_geos: Sequence[str], law: Assignment
     sub = p.subset(start=None, end=te)
     dq = panel_quality_report(sub)
     in_test = [g for g in dq["gaps"] if np.datetime64(g["end"]) >= ts]
-    tg = set(treat_geos)
+    tg = {_geo_str(g) for g in treat_geos}
     out["data_quality_test"] = {
         "gaps_in_test_treat": [g for g in in_test if g["geo"] in tg],
         "gaps_in_test_control": [g for g in in_test if g["geo"] in set(ctrl_geos)],
