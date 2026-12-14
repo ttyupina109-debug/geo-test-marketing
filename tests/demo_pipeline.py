@@ -153,6 +153,7 @@ v = gx.validity_checks(cap_all, best["best"], ts, te, main=res, exclude_dates=ba
                        placebo_panels={"заказы другой категории": pl})
 pd.set_option("display.max_colwidth", 70)
 print(v["summary"][["check", "result", "status"]].to_string(index=False))
+print("решение:", gx.decision_rule(res, v, breakeven_lift=0.03))
 rep_all = gt.merge_geos(c_all["repeat_orders"], sp["mapping"]).drop_geos(drop)
 rr = gx.geox_analyze(rep_all, best["best"], ts, te, exclude_dates=bad)
 print(f"повторные заказы (GeoX): lift {rr['percent_lift']:+.2%} "

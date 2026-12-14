@@ -1853,12 +1853,23 @@ def analyze_geo_test(panel: GeoPanel, treat_geos: Sequence[str], law: Assignment
     pe = np.datetime64(pre_end, "D") if pre_end is not None else ts - np.timedelta64(1, "D")
     pre = p.date_mask(pre_start, pe)
     post = p.date_mask(ts, te)
+    if p.dates[-1] < te:
+        raise ValueError(f"Данные заканчиваются {p.dates[-1]}, а тест — {te}: дождитесь выгрузки или сдвиньте test_end.")
     treat = p.mask(treat_geos)
     control = law.control_mask(p.geos, treat)
     ctrl_geos = p.geos[control].tolist()
     coverage = analysis_coverage(panel, p.geos[treat | control], ts, te, exclude_dates)
     if pe >= ts or not coverage["used_dates"]:
         raise ValueError("Предпериод должен закончиться до запуска; нужны полные даты теста.")
+    lost = post & ~_complete_rows(p.values[:, treat | control])
+    warnings_pre = []
+    if post.sum() and lost.sum() > 0.25 * post.sum():
+        warnings_pre.append(f"Из {int(post.sum())} дней теста {int(lost.sum())} без полных данных: метрика не "
+                            "созрела (когортная/повторная — см. maturity_plan) или сбой выгрузки. Оценка — только "
+                            "по полным датам (coverage); до решения дождитесь догрузки.")
+    if p.meta.get("additive") is False:
+        warnings_pre.append(f"Метрика «{p.name}» неаддитивна: методы работают с суммами по регионам; для доли "
+                            "анализируйте числитель и знаменатель отдельно.")
     pairs = np.array([(law.pairs or {}).get(g, -1) for g in p.geos]) if law.rule == "pairs" else None
     out: dict = {"method": method, "n_treat": int(treat.sum()), "n_control": int(control.sum()),
                  "pre_days": int(pre.sum()), "test_days": int(post.sum())}
@@ -1945,7 +1956,7 @@ def analyze_geo_test(panel: GeoPanel, treat_geos: Sequence[str], law: Assignment
         warn.append(f"Слабая подгонка на предпериоде (R² = {est.get('r2_pre', float('nan')):.2f}): контрфакт ненадёжен.")
     if out["ad_delivery"]["status"] != "ok":
         warn.append("Сопоставимость рекламной доставки и выполнение плана не подтверждены.")
-    out["warnings"] = warn
+    out["warnings"] = warnings_pre + warn
     return out
 
 
